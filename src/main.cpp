@@ -10,13 +10,21 @@
 //    wakes up immediately when a HID device is plugged in or removed.
 //  - Redraws only when a displayed value changes.
 //
-// Supported devices:
-//  - Logitech G PRO / PRO X / PRO X 2 headsets (Lightspeed dongle, HID++ voltage -> %).
+// Supported devices (see kHidTable for the HID ones):
+//  - Wireless headsets: Logitech (HID++ voltage), SteelSeries Arctis / Nova, HyperX Cloud,
+//    Corsair VOID / HS. Protocol facts from HeadsetControl (Sapd/HeadsetControl).
+//  - Logitech mice and keyboards on Lightspeed / Unifying / Bolt receivers (HID++ 2.0 battery
+//    features 0x1000 / 0x1001 / 0x1004).
+//  - Razer wireless mice (90-byte feature report, command 0x07 0x80, facts from openrazer).
 //  - Scyrox V6/V8 (VID 3554) and V6S/V8S (VID 395A) mice through the 8K dongle.
+//  - PlayStation controllers (DualSense, DualSense Edge, DualShock 4) over USB and Bluetooth:
+//    battery read from the input report, nothing is ever sent to the controller.
 //  - Any Bluetooth LE device exposing the GATT "Battery Service" (0x180F): recent Xbox
 //    controllers, mice, keyboards, BLE headsets...
 //  - Classic Bluetooth devices whose battery Windows knows (PnP property).
 //  - XInput fallback (approximate level) for an Xbox controller not found otherwise.
+//
+// Only battery read commands are ever sent: nothing that changes a device setting.
 
 #define WIN32_LEAN_AND_MEAN
 #ifndef UNICODE
@@ -64,9 +72,9 @@ enum Kind { K_HEADSET, K_MOUSE, K_KEYBOARD, K_GAMEPAD, K_OTHER };
 static const wchar_t kGlyph[] = { 0xE7F6, 0xE962, 0xE765, 0xE7FC, 0xE702 };
 static const wchar_t kBolt = 0xE945;
 
-enum Src { S_LOGI, S_SCY1, S_SCY2, S_GATT, S_PNP, S_XINPUT };
+enum Src { S_HID, S_HPP, S_GATT, S_PNP, S_XINPUT };  // S_HID: kHidTable entry, S_HPP: Logitech HID++ 2.0
 
-enum { ID_REFRESH = 1, ID_AUTOSTART, ID_QUIT, ID_DEV0 = 100 };
+enum { ID_REFRESH = 1, ID_AUTOSTART, ID_UNINSTALL, ID_QUIT, ID_DEV0 = 100 };
 
 // ---------------------------------------------------------------------------------------
 // Shared state
@@ -84,6 +92,11 @@ struct Dev {
     bool    online;      // last read succeeded
     bool    seen;        // marked during a rescan
     DWORD   nextTry;     // GetTickCount() before which we do not retry (BLE device away)
+    WORD    pid;         // USB product ID (HID devices)
+    BYTE    ent;         // S_HID: index in kHidTable
+    BYTE    slot;        // S_HPP: HID++ device index (1..6 behind a receiver, 0xFF direct)
+    BYTE    feat;        // S_HPP: index of the battery feature
+    BYTE    ftype;       // S_HPP: battery feature type (HPP_1000, HPP_1001, HPP_1004)
 };
 
 static CRITICAL_SECTION g_lock;
@@ -175,6 +188,29 @@ static void SetAutostart(bool on) {
     RegCloseKey(k);
 }
 
+// Uninstall: start-up entry, settings, then the exe itself once Sakvolt has quit.
+// A hidden cmd.exe retries "del" for up to ~30 s, until the process has exited.
+// Returns false if the exe could not be scheduled for deletion (to delete by hand).
+static bool Uninstall() {
+    SetAutostart(false);
+    RegDeleteTreeW(HKEY_CURRENT_USER, kRegKey);
+    wchar_t exe[MAX_PATH], sys[MAX_PATH], cmd[3 * MAX_PATH + 200];
+    DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    UINT ns = GetSystemDirectoryW(sys, MAX_PATH);
+    if (!n || n >= MAX_PATH || !ns || ns >= MAX_PATH - 10) return false;
+    for (const wchar_t* c = exe; *c; ++c)
+        if (*c == L'%' || *c == L'"') return false;  // would be expanded / break the quoting
+    lstrcatW(sys, L"\\cmd.exe");
+    wsprintfW(cmd, L"\"%s\" /d /q /c for /l %%i in (1,1,30) do @(ping -n 2 127.0.0.1 >nul & "
+                   L"del /f /q \"%s\" 2>nul & if not exist \"%s\" exit)", sys, exe, exe);
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    if (!CreateProcessW(sys, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
 // ---------------------------------------------------------------------------------------
 // HID: I/O with timeout (overlapped)
 // ---------------------------------------------------------------------------------------
@@ -182,19 +218,28 @@ static void SetAutostart(bool on) {
 struct Hid {
     HANDLE h;
     HANDLE ev;
-    USHORT inLen, outLen;
+    USHORT inLen, outLen, featLen;
 };
 
+// Read/write access first. Fallbacks: read only (game controllers), then no access at all:
+// enough for feature reports on collections Windows keeps for itself (Razer mice).
 static bool HidOpen(Hid& d, const wchar_t* path) {
-    d.h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                      nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    static const DWORD kAccess[] = { GENERIC_READ | GENERIC_WRITE, GENERIC_READ, 0 };
+    d.h = INVALID_HANDLE_VALUE;
+    for (int i = 0; i < 3 && d.h == INVALID_HANDLE_VALUE; ++i)
+        d.h = CreateFileW(path, kAccess[i], FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
     if (d.h == INVALID_HANDLE_VALUE) return false;
     d.ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    d.inLen = d.outLen = 0;
+    d.inLen = d.outLen = d.featLen = 0;
     PHIDP_PREPARSED_DATA pp;
     if (HidD_GetPreparsedData(d.h, &pp)) {
         HIDP_CAPS c;
-        if (HidP_GetCaps(pp, &c) == HIDP_STATUS_SUCCESS) { d.inLen = c.InputReportByteLength; d.outLen = c.OutputReportByteLength; }
+        if (HidP_GetCaps(pp, &c) == HIDP_STATUS_SUCCESS) {
+            d.inLen = c.InputReportByteLength;
+            d.outLen = c.OutputReportByteLength;
+            d.featLen = c.FeatureReportByteLength;
+        }
         HidD_FreePreparsedData(pp);
     }
     return true;
@@ -249,28 +294,48 @@ static bool HidReadMatch(Hid& d, BYTE* buf, DWORD cap, DWORD timeoutMs, F match)
 // Battery providers
 // ---------------------------------------------------------------------------------------
 
-struct Reading { int pct; bool charging; bool ok; };
+struct Reading { int pct; bool charging; bool ok; bool approx; };
 
-// Logitech G PRO / PRO X / PRO X 2: HID++ "long" (0x11), function 0x06 0x0D -> voltage.
-// Protocol and calibration from HeadsetControl (Sapd/HeadsetControl, GPL-3.0).
-static Reading ReadLogitech(const wchar_t* path) {
+// Logitech wireless headsets: HID++ "long" (0x11), device 0xFF, one function -> voltage.
+// [4..5] = mV (big-endian), [6] == 0x03 charging; [2] == 0xFF: dongle present but headset off.
+// Commands and calibrations from HeadsetControl (Sapd/HeadsetControl, GPL-3.0).
+struct Curve { const int* mv; const int* pct; int n; };
+struct LogiHs { BYTE feat, fn; Curve curve; };
+
+// G PRO / PRO X / PRO X 2: official Logitech discharge curve (G Hub:
+// pro_headset/pro_x_wireless_headset_battery.xml, PID 0x0ABA), reduced to 15 points.
+// HeadsetControl's table was too pessimistic below 50 %.
+static const int kProMv[]   = { 4102, 4046, 3993, 3915, 3838, 3789, 3758, 3736, 3707, 3661, 3644, 3548, 3426, 3343, 3293 };
+static const int kProPct[]  = {  100,   95,   90,   80,   70,   60,   50,   40,   30,   20,   15,   10,    5,    2,    0 };
+static const int kG533Mv[]  = { 4200, 3850, 3790, 3750, 3680, 3330 };
+static const int kG535Mv[]  = { 4175, 3817, 3766, 3730, 3664, 3310 };
+static const int kG6Pct[]   = {  100,   50,   30,   20,    5,    0 };
+static const int kG633Mv[]  = { 4100, 3950, 3850, 3750, 3650, 3500, 3300, 3150 };
+static const int kG633Pct[] = {  100,   80,   60,   40,   20,   10,    5,    0 };
+
+enum { LH_PRO, LH_G533, LH_G535, LH_G633 };
+static const LogiHs kLogiHs[] = {
+    { 0x06, 0x0D, { kProMv, kProPct, 15 } },
+    { 0x07, 0x01, { kG533Mv, kG6Pct, 6 } },
+    { 0x05, 0x0D, { kG535Mv, kG6Pct, 6 } },
+    { 0x08, 0x0A, { kG633Mv, kG633Pct, 8 } },   // G633 / G635 / G733 / G933 / G935
+};
+
+static Reading ReadLogitech(const wchar_t* path, const LogiHs& m) {
     Reading r = { -1, false, false };
     Hid d;
     if (!HidOpen(d, path)) return r;
-    BYTE req[20] = { 0x11, 0xFF, 0x06, 0x0D };
+    BYTE req[20] = { 0x11, 0xFF, m.feat, m.fn };
     BYTE rx[64];
+    BYTE f = m.feat, fn = m.fn;
     if (HidWrite(d, req, sizeof(req)) &&
-        HidReadMatch(d, rx, sizeof(rx), 600, [](const BYTE* b, DWORD n) {
-            return n >= 7 && b[0] == 0x11 && b[1] == 0xFF && ((b[2] == 0x06 && b[3] == 0x0D) || b[2] == 0xFF);
+        HidReadMatch(d, rx, sizeof(rx), 600, [f, fn](const BYTE* b, DWORD n) {
+            return n >= 7 && b[0] == 0x11 && b[1] == 0xFF && ((b[2] == f && b[3] == fn) || b[2] == 0xFF);
         })) {
         if (rx[2] != 0xFF) {
-            // Official Logitech discharge curve (G Hub: pro_headset/pro_x_wireless_headset_battery.xml,
-            // PID 0x0ABA), reduced to 15 points. HeadsetControl's table was too pessimistic below 50 %.
-            static const int mv[]  = { 4102, 4046, 3993, 3915, 3838, 3789, 3758, 3736, 3707, 3661, 3644, 3548, 3426, 3343, 3293 };
-            static const int pct[] = {  100,   95,   90,   80,   70,   60,   50,   40,   30,   20,   15,   10,    5,    2,    0 };
             int v = (rx[4] << 8) | rx[5];
             if (v >= 3000) {
-                r.pct = Interp(mv, pct, 15, v);
+                r.pct = Interp(m.curve.mv, m.curve.pct, m.curve.n, v);
                 r.charging = rx[6] == 0x03;
                 r.ok = true;
             }
@@ -345,6 +410,466 @@ static Reading ReadScyrox2(const wchar_t* path) {
         }
     }
     HidClose(d);
+    return r;
+}
+
+// --- Generic request / answer on a HID collection ---------------------------------------
+// The answer is handed over like hidapi does: without the leading report ID 0 of devices
+// that do not number their reports, so the byte offsets are the ones HeadsetControl uses.
+// m = up to 4 (offset, value) pairs the answer must have, after at least minLen bytes.
+struct Want { BYTE minLen; signed char at[4]; BYTE val[4]; };
+
+static int HidAsk(Hid& d, const BYTE* req, DWORD len, BYTE* out, const Want& m) {
+    if (!HidWrite(d, req, len)) return -1;
+    BYTE rx[256];
+    int got = -1;
+    if (!HidReadMatch(d, rx, sizeof(rx), 1000, [&](const BYTE* b, DWORD n) {
+            if (n && b[0] == 0) { ++b; --n; }
+            if (n < m.minLen) return false;
+            for (int i = 0; i < 4; ++i)
+                if (m.at[i] >= 0 && b[m.at[i]] != m.val[i]) return false;
+            got = (int)Min<DWORD>(n, 128);
+            CopyMemory(out, b, got);
+            return true;
+        })) return -1;
+    return got;
+}
+
+static int Clamp100(int v) { return v < 0 ? 0 : v > 100 ? 100 : v; }
+
+// Protocols of kHidTable.
+enum Proto {
+    P_LOGI,        // Logitech headset, arg = kLogiHs index
+    P_SCY1, P_SCY2,
+    P_SS_LEGACY,   // SteelSeries Arctis 1 / 7X / 7P (arg 0) and Arctis 7 (arg 1)
+    P_SS_A9,       // SteelSeries Arctis 9
+    P_SS_PROWL,    // SteelSeries Arctis Pro Wireless
+    P_SS_NOVA,     // SteelSeries Nova "0xB0" status, arg = NV_xxx
+    P_SS_NOVAPRO,  // SteelSeries Arctis Nova Pro Wireless base station
+    P_SS_OMNI,     // SteelSeries Arctis Nova Pro Omni hub
+    P_HX_CLOUD2,   // HyperX Cloud II Wireless (HP)
+    P_HX_ALPHA,    // HyperX Cloud Alpha Wireless
+    P_HX_ALPHA2,   // HyperX Cloud Alpha 2 Wireless
+    P_CORSAIR,     // Corsair VOID / HS (legacy wireless protocol)
+    P_HPP,         // Logitech HID++ 2.0 receiver or device (mice, keyboards)
+    P_RAZER,       // Razer mouse (feature report), model in kRazer
+    P_PS,          // PlayStation controller, arg 1 = DualSense, 0 = DualShock 4
+};
+enum { NV_7PLUS, NV_7_STEPS, NV_7_PCT, NV_5 };
+
+// --- SteelSeries (Arctis, Nova). Facts from HeadsetControl. ---
+static Reading ReadSteelSeries(const wchar_t* path, int proto, int arg) {
+    Reading r = { -1, false, false };
+    Hid d;
+    if (!HidOpen(d, path)) return r;
+    BYTE b[128];
+    const Want any = { 1, { -1, -1, -1, -1 }, {} };
+    int n;
+    switch (proto) {
+        case P_SS_LEGACY: {
+            BYTE req[2] = { 0x06, (BYTE)(arg ? 0x18 : 0x12) };
+            n = HidAsk(d, req, 2, b, any);
+            if (arg == 0 && n >= 4 && b[2] != 0x01) { r.pct = Clamp100(b[3]); r.ok = true; }  // [2] == 1: offline
+            if (arg == 1 && n >= 3) { r.pct = Clamp100(b[2]); r.ok = true; }
+            break;
+        }
+        case P_SS_A9: {  // [3] = 0x64..0x9A, [4] == 1 charging
+            BYTE req[2] = { 0x00, 0x20 };
+            n = HidAsk(d, req, 2, b, any);
+            if (n >= 5) { r.pct = Clamp100((b[3] - 0x64) * 100 / (0x9A - 0x64)); r.charging = b[4] == 0x01; r.ok = true; }
+            break;
+        }
+        case P_SS_PROWL: {  // 0x41 0xAA: [0] == 2 offline; 0x40 0xAA: [0] = 0..4
+            BYTE req[2] = { 0x41, 0xAA };
+            n = HidAsk(d, req, 2, b, any);
+            if (n >= 1 && b[0] != 0x02) {
+                req[0] = 0x40;
+                n = HidAsk(d, req, 2, b, any);
+                if (n >= 1 && b[0] <= 4) { r.pct = b[0] * 25; r.ok = true; }
+            }
+            break;
+        }
+        case P_SS_NOVA: {  // 0x00 0xB0 -> status report starting with 0xB0
+            BYTE req[2] = { 0x00, 0xB0 };
+            n = HidAsk(d, req, 2, b, Want{ 5, { 0, -1, -1, -1 }, { 0xB0 } });
+            if (n < 5) break;
+            if (arg == NV_7PLUS) {
+                if (b[1] == 0x01) break;  // headset offline
+                r.pct = Clamp100(b[2] * 25);
+                r.charging = b[3] == 0x01;
+            } else if (arg == NV_5) {
+                if (b[1] == 0x02) break;
+                r.pct = Clamp100(b[3]);
+                r.charging = b[4] == 0x01;
+            } else {
+                if (b[3] == 0x00) break;
+                r.pct = Clamp100(arg == NV_7_STEPS ? b[2] * 25 : b[2]);
+                r.charging = b[3] == 0x01 || b[3] == 0x02;
+            }
+            r.ok = true;
+            break;
+        }
+        case P_SS_NOVAPRO: {  // [6] = 0..8, [15]: 1 offline, 2 charging by cable
+            BYTE req[2] = { 0x06, 0xB0 };
+            n = HidAsk(d, req, 2, b, any);
+            if (n >= 16 && b[15] != 0x01) { r.pct = Clamp100(b[6] * 100 / 8); r.charging = b[15] == 0x02; r.ok = true; }
+            break;
+        }
+        case P_SS_OMNI: {  // 0x01 0xB0 -> [6] = %, [15]: 1 offline, 2 charging
+            BYTE req[2] = { 0x01, 0xB0 };
+            n = HidAsk(d, req, 2, b, Want{ 16, { 0, 1, -1, -1 }, { 0x01, 0xB0 } });
+            if (n >= 16 && b[15] != 0x01 && b[6] <= 100) { r.pct = b[6]; r.charging = b[15] == 0x02; r.ok = true; }
+            break;
+        }
+    }
+    HidClose(d);
+    return r;
+}
+
+// --- HyperX Cloud. Facts from HeadsetControl. ---
+static Reading ReadHyperX(const wchar_t* path, int proto) {
+    Reading r = { -1, false, false };
+    Hid d;
+    if (!HidOpen(d, path)) return r;
+    BYTE b[128];
+    if (proto == P_HX_CLOUD2) {
+        // 06 FF BB cmd: 0x02 -> [7] = %, 0x03 -> [4] == 1 charging.
+        BYTE req[52] = { 0x06, 0xFF, 0xBB, 0x02 };
+        auto is = [](BYTE cmd) { return Want{ 8, { 0, 1, 2, 3 }, { 0x06, 0xFF, 0xBB, cmd } }; };
+        if (HidAsk(d, req, sizeof(req), b, is(0x02)) > 0 && b[7] <= 100) {
+            r.pct = b[7];
+            r.ok = true;
+            req[3] = 0x03;
+            if (HidAsk(d, req, sizeof(req), b, is(0x03)) > 0) r.charging = b[4] == 0x01;
+        }
+    } else if (proto == P_HX_ALPHA) {
+        // 21 BB cmd: 0x03 -> [3] == 1 offline, 0x0C -> [3] == 1 charging, 0x0B -> [3] = %.
+        BYTE req[31] = { 0x21, 0xBB, 0x03 };
+        auto is = [](BYTE cmd) { return Want{ 4, { 0, 2, -1, -1 }, { 0x21, cmd } }; };
+        if (HidAsk(d, req, sizeof(req), b, is(0x03)) > 0 && b[3] != 0x01) {
+            req[2] = 0x0C;
+            bool chg = HidAsk(d, req, sizeof(req), b, is(0x0C)) > 0 && b[3] == 0x01;
+            req[2] = 0x0B;
+            if (HidAsk(d, req, sizeof(req), b, is(0x0B)) > 0 && b[3] <= 100) { r.pct = b[3]; r.charging = chg; r.ok = true; }
+        }
+    } else if (proto == P_HX_ALPHA2) {
+        // Request [cmd, sub] -> reply [cmd + 1, sub, ...]. 0x52 0x01: [2] == 0 headset not
+        // connected. 0x50 0x02: [2] = %, [3] == 1 charging.
+        BYTE req[64] = { 0x52, 0x01 };
+        if (HidAsk(d, req, sizeof(req), b, Want{ 4, { 0, 1, -1, -1 }, { 0x53, 0x01 } }) > 0 &&
+            b[2] != 0x00) {
+            req[0] = 0x50;
+            req[1] = 0x02;
+            if (HidAsk(d, req, sizeof(req), b, Want{ 4, { 0, 1, -1, -1 }, { 0x51, 0x02 } }) > 0 &&
+                b[2] <= 100) {
+                r.pct = b[2];
+                r.charging = b[3] == 0x01;
+                r.ok = true;
+            }
+        }
+    }
+    HidClose(d);
+    return r;
+}
+
+// --- Corsair VOID / HS (legacy wireless). Facts from HeadsetControl. ---
+// 0xC9 0x64 -> [2] = % (bit 7 = microphone up), [4]: 0 disconnected, 1/2 on battery, 4/5 charging.
+static Reading ReadCorsair(const wchar_t* path) {
+    Reading r = { -1, false, false };
+    Hid d;
+    if (!HidOpen(d, path)) return r;
+    BYTE req[2] = { 0xC9, 0x64 }, b[128];
+    if (HidAsk(d, req, 2, b, Want{ 5, { 0, -1, -1, -1 }, { 0x64 } }) > 0) {
+        int st = b[4], pct = b[2] & 0x7F;
+        if ((st == 1 || st == 2 || st == 4 || st == 5) && pct <= 100) {
+            r.pct = pct;
+            r.charging = st == 4 || st == 5;
+            r.ok = true;
+        }
+    }
+    HidClose(d);
+    return r;
+}
+
+// --- Razer mice: 90-byte feature report (report ID 0). Facts from openrazer. ---
+// [0] status, [1] transaction ID, [2..3] remaining packets, [4] protocol, [5] data size,
+// [6] command class, [7] command ID, [8..87] arguments, [88] XOR of [2..87].
+// 0x07 0x80: battery, arguments[1] = 0..255. 0x07 0x84: charging, arguments[1] = 1.
+struct RazerModel { WORD pid; BYTE tid; BYTE mi; WORD waitMs; const wchar_t* name; };
+static const RazerModel kRazer[] = {
+    { 0x005A, 0x3F, 0,   1, L"Razer Lancehead Wireless" },
+    { 0x0072, 0x3F, 0,  31, L"Razer Mamba Wireless" },
+    { 0x007D, 0x3F, 0,  60, L"Razer DeathAdder V2 Pro" },
+    { 0x0090, 0x1F, 0,  31, L"Razer Naga Pro" },
+    { 0x0088, 0x1F, 0,  31, L"Razer Basilisk Ultimate" },
+    { 0x006F, 0x1F, 0,  31, L"Razer Lancehead Wireless" },
+    { 0x0062, 0x1F, 0, 400, L"Razer Atheris" },
+    { 0x0094, 0x1F, 0, 400, L"Razer Orochi V2" },
+    { 0x00E0, 0x1F, 0, 400, L"Razer Orochi V2" },
+    { 0x0077, 0x1F, 0,  31, L"Razer Pro Click" },
+    { 0x009C, 0x1F, 0,  31, L"Razer DeathAdder V2 X HyperSpeed" },
+    { 0x00A6, 0x1F, 0,  31, L"Razer Viper V2 Pro" },
+    { 0x009F, 0x1F, 0,  60, L"Razer Viper Mini SE" },
+    { 0x00DB, 0x1F, 0,  31, L"Razer Cobra HyperSpeed" },
+    { 0x00B0, 0x1F, 0,  31, L"Razer Cobra Pro" },
+    { 0x00B7, 0x1F, 0,  31, L"Razer DeathAdder V3 Pro" },
+    { 0x00C3, 0x1F, 0,  31, L"Razer DeathAdder V3 Pro" },
+    { 0x00C5, 0x1F, 0,  31, L"Razer DeathAdder V3 HyperSpeed" },
+    { 0x00B3, 0x1F, 0,  60, L"Razer HyperPolling Dongle" },
+    { 0x00AB, 0x1F, 0,  31, L"Razer Basilisk V3 Pro" },
+    { 0x00CD, 0x1F, 0,  31, L"Razer Basilisk V3 Pro 35K" },
+    { 0x00D7, 0x1F, 0,  31, L"Razer Basilisk V3 Pro 35K" },
+    { 0x009A, 0x1F, 0,  31, L"Razer Pro Click Mini" },
+    { 0x00A8, 0x1F, 0,  31, L"Razer Naga V2 Pro" },
+    { 0x00B4, 0x1F, 0,  31, L"Razer Naga V2 HyperSpeed" },
+    { 0x00B8, 0x1F, 0,  60, L"Razer Viper V3 HyperSpeed" },
+    { 0x00B9, 0x1F, 0,  31, L"Razer Basilisk V3 X HyperSpeed" },
+    { 0x00D4, 0x1F, 0,  31, L"Razer Basilisk Mobile" },
+    { 0x00BF, 0x1F, 0,  31, L"Razer DeathAdder V4 Pro" },
+    { 0x00E6, 0x1F, 3,  60, L"Razer Viper V4 Pro" },
+    { 0x00C1, 0x1F, 0,  60, L"Razer Viper V3 Pro" },
+    { 0x00DF, 0x1F, 0,  60, L"Razer Viper V3 Pro SE" },
+    { 0x00C8, 0x1F, 0,  31, L"Razer Pro Click V2 Vertical" },
+    { 0x00D1, 0x1F, 0,  31, L"Razer Pro Click V2" },
+    { 0x0025, 0xFF, 0,   1, L"Razer Mamba" },
+    { 0x0045, 0xFF, 0,   1, L"Razer Mamba" },
+    { 0x007B, 0xFF, 0,  60, L"Razer Viper Ultimate" },
+    { 0x0083, 0xFF, 0,  31, L"Razer Basilisk X HyperSpeed" },
+};
+
+static const RazerModel* FindRazer(WORD pid) {
+    for (const RazerModel& m : kRazer)
+        if (m.pid == pid) return &m;
+    return nullptr;
+}
+
+// Returns the answer's arguments[1], or -1 (mouse off / asleep, or no answer).
+static int RazerGet(HANDLE h, const RazerModel& m, BYTE cmd) {
+    BYTE q[91] = {}, a[91];
+    BYTE* r = q + 1;  // q[0] = report ID 0
+    r[1] = m.tid;
+    r[5] = 0x02;
+    r[6] = 0x07;
+    r[7] = cmd;
+    for (int i = 2; i < 88; ++i) r[88] ^= r[i];
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (!HidD_SetFeature(h, q, sizeof(q))) return -1;
+        Sleep(m.waitMs);
+        ZeroMemory(a, sizeof(a));
+        if (!HidD_GetFeature(h, a, sizeof(a))) return -1;
+        const BYTE* s = a + 1;
+        if (s[6] == 0x07 && s[7] == cmd) {
+            if (s[0] == 0x02) return s[9];  // successful
+            if (s[0] != 0x01) return -1;    // failed / timeout (mouse off) / not supported
+        }
+        Sleep(10);  // busy or mismatched answer: try again
+    }
+    return -1;
+}
+
+static Reading ReadRazer(const wchar_t* path, WORD pid) {
+    Reading r = { -1, false, false };
+    const RazerModel* m = FindRazer(pid);
+    Hid d;
+    if (!m || !HidOpen(d, path)) return r;
+    int lvl = RazerGet(d.h, *m, 0x80);
+    if (lvl >= 0) {
+        r.pct = lvl * 100 / 255;
+        r.charging = RazerGet(d.h, *m, 0x84) == 1;
+        r.ok = true;
+    }
+    HidClose(d);
+    return r;
+}
+
+// --- PlayStation controllers: battery from the input report (Linux hid-playstation.c). ---
+// Nothing is sent to the controller. USB: report 0x01. Bluetooth: full report 0x31
+// (DualSense) / 0x11 (DualShock 4). Over Bluetooth the controller only sends those once
+// something has read its calibration feature report (Steam, DS4Windows...): until then it
+// sends a short 0x01 report without battery. Reading that feature report ourselves would
+// switch the controller and break games reading the short report (DirectInput), so it is
+// opt-in: DWORD "PlayStationBluetooth" = 1 in HKCU\Software\Sakvolt.
+// DualSense status byte: low nibble = level 0..10 (x10 + 5 %), high nibble 0 discharging,
+// 1 charging, 2 full. DualShock 4: low nibble = level, bit 4 = cable plugged (11 = full).
+static Reading ReadPlayStation(const wchar_t* path, bool ds5, WORD pid) {
+    Reading r = { -1, false, false };
+    Hid d;
+    if (!HidOpen(d, path)) return r;
+    bool usb = ContainsI(path, L"vid_054c");
+    BYTE want = usb ? 0x01 : ds5 ? 0x31 : 0x11;
+    BYTE rx[600];  // the DualShock 4 declares large Bluetooth reports (ReadFile needs the full size)
+    bool got = false;
+    for (int pass = 0; pass < 2 && !got; ++pass) {
+        got = HidReadMatch(d, rx, sizeof(rx), 300, [want](const BYTE* b, DWORD n) { return n >= 64 && b[0] == want; });
+        if (got || usb || pass || !RegGetDword(L"PlayStationBluetooth", 0) || !d.featLen || d.featLen > sizeof(rx)) break;
+        ZeroMemory(rx, sizeof(rx));
+        rx[0] = 0x05;  // calibration feature report: the controller then sends its full report
+        HidD_GetFeature(d.h, rx, d.featLen);
+    }
+    if (got) {
+        int s = rx[ds5 ? (usb ? 53 : 54) : (usb ? 30 : 32)];
+        int lvl = s & 0x0F;
+        if (ds5) {
+            int st = s >> 4;
+            if (st <= 2) {
+                r.pct = st == 2 ? 100 : Min(lvl * 10 + 5, 100);
+                r.charging = st == 1;
+                r.ok = true;
+            }
+        } else if (pid == 0x0BA0 && (rx[31] & 0x04)) {
+            // USB dongle without a controller.
+        } else if (s & 0x10) {
+            if (lvl <= 11) { r.pct = lvl >= 10 ? 100 : lvl * 10 + 5; r.charging = lvl <= 10; r.ok = true; }
+        } else {
+            r.pct = lvl >= 10 ? 100 : lvl * 10 + 5;
+            r.ok = true;
+        }
+    }
+    HidClose(d);
+    return r;
+}
+
+// --- Logitech HID++ 2.0: mice and keyboards (Lightspeed / Unifying / Bolt receivers) ---
+// Long request [0x11, device, feature index, function << 4 | software ID, params...] on the
+// receiver's FF00:0002 collection. Answers come back there; HID++ 1.0 errors (device absent
+// or asleep) come back as short 0x10 reports on the FF00:0001 collection, read in parallel.
+// Feature indexes come from the Root feature (index 0, function 0 = getFeature(ID)).
+// Battery: 0x1004 Unified Battery (fn 1), 0x1000 Battery Status (fn 0), 0x1001 Battery
+// Voltage (fn 0). Name and type: 0x0005 Device Name. All read-only (Solaar, Linux hid-logitech-hidpp).
+enum { HPP_1000, HPP_1001, HPP_1004 };
+enum { HPP_OK, HPP_ERR10, HPP_ERR20, HPP_NOREPLY };
+static const BYTE kHppSw = 0x0B;  // our software ID, echoed in the answer
+
+struct HppRx {           // one receiver (or a device plugged by cable)
+    wchar_t lng[200];    // FF00:0002 collection (long reports)
+    wchar_t sht[200];    // FF00:0001 collection (short reports), may be empty
+    DEVINST parent;
+    WORD    pid;
+    BYTE    skip;        // slots without a battery device (bit = slot, bit 0 = direct device)
+};
+enum { MAX_HPP = 4 };
+static HppRx g_hpp[MAX_HPP];  // worker thread only
+static int g_hppCount;
+
+struct Hpp { Hid lg, sh; bool hasSh; };
+
+static bool HppOpen(Hpp& p, const HppRx& x) {
+    if (!HidOpen(p.lg, x.lng)) return false;
+    p.hasSh = x.sht[0] && HidOpen(p.sh, x.sht);
+    return true;
+}
+
+static void HppClose(Hpp& p) {
+    HidClose(p.lg);
+    if (p.hasSh) HidClose(p.sh);
+}
+
+// One HID++ call. out = the 16 parameter bytes of the answer, err = error code.
+static int HppCall(Hpp& p, BYTE dev, BYTE feat, BYTE fn, BYTE p0, BYTE p1, BYTE* out, BYTE* err) {
+    BYTE fs = (BYTE)((fn << 4) | kHppSw);
+    BYTE req[20] = { 0x11, dev, feat, fs, p0, p1 };
+    if (!HidWrite(p.lg, req, sizeof(req))) return HPP_NOREPLY;
+    BYTE bl[64], bs[64];
+    OVERLAPPED ol = {}, os = {};
+    ol.hEvent = p.lg.ev;
+    os.hEvent = p.hasSh ? p.sh.ev : nullptr;
+    DWORD nl = Min<DWORD>(p.lg.inLen ? p.lg.inLen : 20, sizeof(bl));
+    DWORD ns = p.hasSh ? Min<DWORD>(p.sh.inLen ? p.sh.inLen : 7, sizeof(bs)) : 0;
+    bool pendL = false, pendS = false;
+    int res = HPP_NOREPLY;
+    DWORD end = GetTickCount() + 500;
+    for (;;) {
+        if (!pendL) {
+            ResetEvent(p.lg.ev);
+            if (!ReadFile(p.lg.h, bl, nl, nullptr, &ol) && GetLastError() != ERROR_IO_PENDING) break;
+            pendL = true;
+        }
+        if (p.hasSh && !pendS) {
+            ResetEvent(p.sh.ev);
+            if (!ReadFile(p.sh.h, bs, ns, nullptr, &os) && GetLastError() != ERROR_IO_PENDING) break;
+            pendS = true;
+        }
+        DWORD now = GetTickCount();
+        if ((LONG)(end - now) <= 0) break;
+        HANDLE evs[2] = { p.lg.ev, os.hEvent };
+        DWORD w = WaitForMultipleObjects(p.hasSh ? 2 : 1, evs, FALSE, end - now);
+        DWORD got = 0;
+        if (w == WAIT_OBJECT_0) {
+            pendL = false;
+            if (!GetOverlappedResult(p.lg.h, &ol, &got, FALSE)) break;
+            if (got >= 20 && bl[0] == 0x11 && bl[1] == dev) {
+                if (bl[2] == feat && bl[3] == fs) { CopyMemory(out, bl + 4, 16); res = HPP_OK; }
+                else if (bl[2] == 0xFF && bl[3] == feat && bl[4] == fs) { *err = bl[5]; res = HPP_ERR20; }
+            }
+        } else if (w == WAIT_OBJECT_0 + 1) {
+            pendS = false;
+            if (!GetOverlappedResult(p.sh.h, &os, &got, FALSE)) break;
+            if (got >= 7 && bs[0] == 0x10 && bs[1] == dev && bs[2] == 0x8F && bs[3] == feat && bs[4] == fs) {
+                *err = bs[5];
+                res = HPP_ERR10;
+            }
+        } else {
+            break;
+        }
+        if (res != HPP_NOREPLY) break;
+    }
+    DWORD g;
+    if (pendL) { CancelIo(p.lg.h); GetOverlappedResult(p.lg.h, &ol, &g, TRUE); }
+    if (pendS) { CancelIo(p.sh.h); GetOverlappedResult(p.sh.h, &os, &g, TRUE); }
+    return res;
+}
+
+// Root.getFeature(id) -> index (0 = not supported).
+static int HppFeature(Hpp& p, BYTE dev, WORD id, BYTE* idx, BYTE* err) {
+    BYTE o[16];
+    int rc = HppCall(p, dev, 0x00, 0, (BYTE)(id >> 8), (BYTE)id, o, err);
+    *idx = rc == HPP_OK ? o[0] : 0;
+    return rc;
+}
+
+static Reading ReadHpp(const Dev& d) {
+    Reading r = { -1, false, false };
+    const HppRx* x = nullptr;
+    for (int i = 0; i < g_hppCount; ++i)
+        if (!lstrcmpW(g_hpp[i].lng, d.path)) x = &g_hpp[i];
+    Hpp p;
+    if (!x || !HppOpen(p, *x)) return r;
+    BYTE o[16], err;
+    if (d.ftype == HPP_1004) {
+        // getStatus: [0] = %, [1] = level flags (1 critical, 2 low, 4 good, 8 full),
+        // [2] = 0 discharging, 1 charging, 2 slow charging, 3 full, 4 error.
+        if (HppCall(p, d.slot, d.feat, 1, 0, 0, o, &err) == HPP_OK && o[0] <= 100 && o[2] != 4) {
+            r.pct = o[0];
+            if (!o[0] && o[1]) {  // no percentage: coarse level only
+                r.pct = o[1] & 8 ? 90 : o[1] & 4 ? 50 : o[1] & 2 ? 20 : 5;
+                r.approx = true;
+            }
+            r.charging = o[2] == 1 || o[2] == 2;
+            r.ok = true;
+        }
+    } else if (d.ftype == HPP_1000) {
+        // GetBatteryLevelStatus: [0] = %, [2] = 0 discharging, 1 recharging, 2 almost full,
+        // 3 full, 4 slow recharge, 5 invalid battery, 6 thermal error.
+        if (HppCall(p, d.slot, d.feat, 0, 0, 0, o, &err) == HPP_OK && o[0] <= 100 && o[2] <= 4) {
+            r.pct = o[2] == 3 && !o[0] ? 100 : o[0];
+            r.charging = o[2] == 1 || o[2] == 2 || o[2] == 4;
+            r.ok = true;
+        }
+    } else {
+        // GetBatteryVoltage: [0..1] = mV (big-endian), [2] bit 7 = external power,
+        // bits 0..2 = 0 charging, 1 full. Voltage -> % table from Solaar / Linux.
+        static const int mv[]  = { 4186, 4067, 3989, 3922, 3859, 3811, 3778, 3751, 3717, 3671, 3646, 3579, 3500 };
+        static const int pct[] = {  100,   90,   80,   70,   60,   50,   40,   30,   20,   10,    5,    2,    0 };
+        if (HppCall(p, d.slot, d.feat, 0, 0, 0, o, &err) == HPP_OK) {
+            int v = (o[0] << 8) | o[1];
+            if (v >= 3000 && v <= 5000) {
+                r.pct = Interp(mv, pct, 13, v);
+                r.charging = (o[2] & 0x80) && (o[2] & 0x07) == 0;
+                r.ok = true;
+            }
+        }
+    }
+    HppClose(p);
     return r;
 }
 
@@ -453,6 +978,7 @@ static Reading ReadXInput(int index) {
     static const int lv[] = { 5, 35, 70, 100 };
     r.pct = lv[bi.BatteryLevel & 3];
     r.ok = true;
+    r.approx = true;
     return r;
 }
 
@@ -471,7 +997,8 @@ static Dev* FindOrAdd(const wchar_t* key) {
     return d;
 }
 
-static void AddDev(const wchar_t* key, const wchar_t* name, const wchar_t* path, int kind, int src) {
+static void AddDev(const wchar_t* key, const wchar_t* name, const wchar_t* path, int kind, int src,
+                   int ent = 0, WORD pid = 0, BYTE slot = 0, BYTE feat = 0, BYTE ftype = 0) {
     EnterCriticalSection(&g_lock);
     if (Dev* d = FindOrAdd(key)) {
         Copy(d->name, name, 64);
@@ -480,6 +1007,11 @@ static void AddDev(const wchar_t* key, const wchar_t* name, const wchar_t* path,
         d->src = src;
         d->seen = true;
         d->nextTry = 0;
+        d->ent = (BYTE)ent;
+        d->pid = pid;
+        d->slot = slot;
+        d->feat = feat;
+        d->ftype = ftype;
     }
     LeaveCriticalSection(&g_lock);
 }
@@ -490,7 +1022,172 @@ static bool HasKind(int kind) {
     return false;
 }
 
+static bool KeySeen(const wchar_t* key) {
+    for (int k = 0; k < g_devCount; ++k)
+        if (g_dev[k].seen && !lstrcmpW(g_dev[k].key, key)) return true;
+    return false;
+}
+
+// --- Table of HID devices: one line per model family, read in order (first match wins) ---
+enum { PAGE_VENDOR = 0, PAGE_ANY = 0xFFFF };  // PAGE_VENDOR: any vendor page (>= 0xFF00)
+enum { F_OUT_EXACT = 1, F_USB = 2, F_FEAT91 = 4 };
+
+struct HidModel {
+    WORD vid;
+    const WORD* pids;      // 0-terminated; nullptr = any product not listed elsewhere
+    WORD page, usage;      // top-level collection; usage 0 = any
+    signed char mi;        // USB interface, -1 = any
+    BYTE out;              // output report length: minimum, or exact with F_OUT_EXACT
+    BYTE flags;
+    BYTE proto, arg, kind;
+    const wchar_t* name;
+};
+
+static const WORD kPidGPro[]    = { 0x0AA7, 0 };
+static const WORD kPidGProX[]   = { 0x0AAA, 0x0ABA, 0 };
+static const WORD kPidGProX2[]  = { 0x0AFB, 0x0AFC, 0 };
+static const WORD kPidG533[]    = { 0x0A66, 0 };
+static const WORD kPidG535[]    = { 0x0AC4, 0 };
+static const WORD kPidG633[]    = { 0x0A5C, 0x0A89, 0 };          // G633, G635
+static const WORD kPidG733[]    = { 0x0AB5, 0x0AFE, 0x0B1F, 0 };
+static const WORD kPidG933[]    = { 0x0A5B, 0x0A87, 0 };          // G933, G935
+static const WORD kPidScy1[]    = { 0xF5F7, 0xF5F6, 0 };
+static const WORD kPidScy2[]    = { 0x000E, 0x000B, 0x000C, 0 };
+static const WORD kPidArctis1[] = { 0x12B3, 0x12B6, 0 };
+static const WORD kPidArctis7X[] = { 0x12D7, 0 };
+static const WORD kPidArctis7P[] = { 0x12D5, 0 };
+static const WORD kPidArctis7[] = { 0x1260, 0x12AD, 0 };
+static const WORD kPidArctis9[] = { 0x12C2, 0x12C4, 0 };
+static const WORD kPidArcProW[] = { 0x1290, 0 };
+static const WORD kPidArctis7p[] = { 0x220E, 0x2212, 0x2216, 0x2236, 0 };  // Arctis 7+
+static const WORD kPidNova7s[]  = { 0x2202, 0x2206, 0x220A, 0x223A, 0x227A, 0x22A4, 0 };  // 0..4 steps
+static const WORD kPidNova7p[]  = { 0x22A1, 0x227E, 0x2258, 0x229E, 0x22AD, 0x22A9, 0x22A5, 0x22A7, 0 };  // %
+static const WORD kPidNova5[]   = { 0x2232, 0x2253, 0 };
+static const WORD kPidNova3P[]  = { 0x2269, 0x226D, 0 };
+static const WORD kPidNovaPro[] = { 0x12E0, 0x12E5, 0 };
+static const WORD kPidNovaOmni[] = { 0x2290, 0 };
+static const WORD kPidCloud2[]  = { 0x0696, 0x018B, 0 };
+static const WORD kPidAlpha[]   = { 0x098D, 0 };
+static const WORD kPidAlpha2[]  = { 0x08BE, 0 };
+static const WORD kPidCorsair[] = { 0x1B1C, 0x1B27, 0x0A14, 0x0A16, 0x0A17, 0x0A1D, 0x0A1A, 0x1B2A, 0x1B23,
+                                    0x1B29, 0x0A55, 0x0A51, 0x0A52, 0x0A38, 0x0A4F, 0x0A2B, 0x0A75, 0x0A56, 0 };
+static const WORD kPidDualSense[] = { 0x0CE6, 0 };
+static const WORD kPidDsEdge[]  = { 0x0DF2, 0 };
+static const WORD kPidDs4[]     = { 0x05C4, 0x09CC, 0x0BA0, 0 };
+
+static const HidModel kHidTable[] = {
+    // Logitech headsets (Lightspeed dongle), HID++ voltage.
+    { 0x046D, kPidGPro,    0xFF43, 0x0202, -1, 0, 0, P_LOGI, LH_PRO,  K_HEADSET, L"Logitech G PRO" },
+    { 0x046D, kPidGProX,   0xFF43, 0x0202, -1, 0, 0, P_LOGI, LH_PRO,  K_HEADSET, L"Logitech G PRO X Wireless" },
+    { 0x046D, kPidGProX2,  0xFF43, 0x0202, -1, 0, 0, P_LOGI, LH_PRO,  K_HEADSET, L"Logitech G PRO X 2" },
+    { 0x046D, kPidG533,    0xFF43, 0x0202,  3, 0, 0, P_LOGI, LH_G533, K_HEADSET, L"Logitech G533" },
+    { 0x046D, kPidG535,    0x000C, 0x0001,  3, 0, 0, P_LOGI, LH_G535, K_HEADSET, L"Logitech G535" },
+    { 0x046D, kPidG633,    0xFF43, 0x0202, -1, 0, 0, P_LOGI, LH_G633, K_HEADSET, L"Logitech G633 / G635" },
+    { 0x046D, kPidG733,    0xFF43, 0x0202, -1, 0, 0, P_LOGI, LH_G633, K_HEADSET, L"Logitech G733" },
+    { 0x046D, kPidG933,    0xFF43, 0x0202, -1, 0, 0, P_LOGI, LH_G633, K_HEADSET, L"Logitech G933 / G935" },
+    // Logitech mice and keyboards: HID++ 2.0 through any other Logitech USB device.
+    { 0x046D, nullptr,     0xFF00, 0x0002, -1, 0, F_USB, P_HPP, 0, K_MOUSE, L"Logitech" },
+    // Scyrox mice (8K dongle).
+    { 0x3554, kPidScy1,    0xFF02, 0x0002, -1, 17, F_OUT_EXACT, P_SCY1, 0, K_MOUSE, L"Scyrox" },
+    { 0x395A, kPidScy2,    0xFF00, 0,      -1, 64, F_OUT_EXACT, P_SCY2, 0, K_MOUSE, L"Scyrox" },
+    // SteelSeries.
+    { 0x1038, kPidArctis1, 0xFF43, 0x0202, -1, 0, 0, P_SS_LEGACY, 0, K_HEADSET, L"SteelSeries Arctis 1 Wireless" },
+    { 0x1038, kPidArctis7X, 0xFF43, 0x0202, -1, 0, 0, P_SS_LEGACY, 0, K_HEADSET, L"SteelSeries Arctis 7X" },
+    { 0x1038, kPidArctis7P, 0xFF43, 0x0202, -1, 0, 0, P_SS_LEGACY, 0, K_HEADSET, L"SteelSeries Arctis 7P" },
+    { 0x1038, kPidArctis7, 0xFF43, 0x0202, -1, 0, 0, P_SS_LEGACY, 1, K_HEADSET, L"SteelSeries Arctis 7" },
+    { 0x1038, kPidArctis9, PAGE_VENDOR, 0,  0, 2, 0, P_SS_A9, 0, K_HEADSET, L"SteelSeries Arctis 9" },
+    { 0x1038, kPidArcProW, PAGE_VENDOR, 0,  0, 2, 0, P_SS_PROWL, 0, K_HEADSET, L"SteelSeries Arctis Pro Wireless" },
+    { 0x1038, kPidArctis7p, 0xFFC0, 0x0001, -1, 0, 0, P_SS_NOVA, NV_7PLUS, K_HEADSET, L"SteelSeries Arctis 7+" },
+    { 0x1038, kPidNova7s,  0xFFC0, 0x0001, -1, 0, 0, P_SS_NOVA, NV_7_STEPS, K_HEADSET, L"SteelSeries Arctis Nova 7" },
+    { 0x1038, kPidNova7p,  0xFFC0, 0x0001, -1, 0, 0, P_SS_NOVA, NV_7_PCT, K_HEADSET, L"SteelSeries Arctis Nova 7" },
+    { 0x1038, kPidNova5,   0xFFC0, 0x0001, -1, 0, 0, P_SS_NOVA, NV_5, K_HEADSET, L"SteelSeries Arctis Nova 5" },
+    { 0x1038, kPidNova3P,  0xFFC0, 0x0001, -1, 0, 0, P_SS_NOVA, NV_5, K_HEADSET, L"SteelSeries Arctis Nova 3 Wireless" },
+    { 0x1038, kPidNovaPro, PAGE_VENDOR, 0,  4, 2, 0, P_SS_NOVAPRO, 0, K_HEADSET, L"SteelSeries Arctis Nova Pro Wireless" },
+    { 0x1038, kPidNovaOmni, 0xFFC0, 0x0001, -1, 0, 0, P_SS_OMNI, 0, K_HEADSET, L"SteelSeries Arctis Nova Pro Omni" },
+    // HyperX.
+    { 0x03F0, kPidCloud2,  0xFF90, 0x0303, -1, 0, 0, P_HX_CLOUD2, 0, K_HEADSET, L"HyperX Cloud II Wireless" },
+    { 0x03F0, kPidAlpha,   PAGE_VENDOR, 0, -1, 31, 0, P_HX_ALPHA, 0, K_HEADSET, L"HyperX Cloud Alpha Wireless" },
+    { 0x03F0, kPidAlpha2,  0xFF13, 0xFF00, -1, 0, 0, P_HX_ALPHA2, 0, K_HEADSET, L"HyperX Cloud Alpha 2 Wireless" },
+    // Corsair VOID / HS.
+    { 0x1B1C, kPidCorsair, 0xFFC5, 0x0001, -1, 0, 0, P_CORSAIR, 0, K_HEADSET, L"Corsair" },
+    // Razer mice: the model list is kRazer.
+    { 0x1532, nullptr,     PAGE_ANY, 0,    -1, 0, F_USB | F_FEAT91, P_RAZER, 0, K_MOUSE, L"Razer" },
+    // PlayStation controllers (USB and Bluetooth).
+    { 0x054C, kPidDualSense, 0x0001, 0x0005, -1, 0, 0, P_PS, 1, K_GAMEPAD, L"DualSense" },
+    { 0x054C, kPidDsEdge,  0x0001, 0x0005, -1, 0, 0, P_PS, 1, K_GAMEPAD, L"DualSense Edge" },
+    { 0x054C, kPidDs4,     0x0001, 0x0005, -1, 0, 0, P_PS, 0, K_GAMEPAD, L"DualShock 4" },
+};
+
+static bool PidIn(const WORD* l, WORD pid) {
+    for (; *l; ++l)
+        if (*l == pid) return true;
+    return false;
+}
+
+static bool VidKnown(WORD vid) {
+    for (const HidModel& m : kHidTable)
+        if (m.vid == vid) return true;
+    return false;
+}
+
+// Vendor ID from an interface path, without opening anything.
+// USB: ...vid_046d&pid_..., Bluetooth: ...vid&0002054c_pid&... (last 4 hex digits).
+static WORD PathVid(const wchar_t* p, bool* usb) {
+    for (; *p; ++p) {
+        if ((p[0] | 32) != 'v' || (p[1] | 32) != 'i' || (p[2] | 32) != 'd' || (p[3] != '_' && p[3] != '&')) continue;
+        DWORD v = 0;
+        int n = 0;
+        for (const wchar_t* q = p + 4;; ++q, ++n) {
+            wchar_t c = *q | 32;
+            int h = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+            if (h < 0) break;
+            v = (v << 4) | h;
+        }
+        if (n >= 4) { *usb = p[3] == '_'; return (WORD)v; }
+    }
+    return 0;
+}
+
+static int MatchModel(const HIDD_ATTRIBUTES& a, const HIDP_CAPS& c, const wchar_t* path, bool usb) {
+    for (int i = 0; i < (int)(sizeof(kHidTable) / sizeof(kHidTable[0])); ++i) {
+        const HidModel& m = kHidTable[i];
+        if (m.vid != a.VendorID) continue;
+        if (m.pids) {
+            if (!PidIn(m.pids, a.ProductID)) continue;
+        } else {
+            bool listed = false;  // "any product": not one listed by another line
+            for (const HidModel& o : kHidTable)
+                if (o.vid == m.vid && o.pids && PidIn(o.pids, a.ProductID)) listed = true;
+            if (listed) continue;
+        }
+        if ((m.flags & F_USB) && !usb) continue;
+        if (m.page == PAGE_VENDOR ? c.UsagePage < 0xFF00 : m.page != PAGE_ANY && m.page != c.UsagePage) continue;
+        if (m.usage && m.usage != c.Usage) continue;
+        if (m.flags & F_OUT_EXACT ? c.OutputReportByteLength != m.out : c.OutputReportByteLength < m.out) continue;
+        if ((m.flags & F_FEAT91) && c.FeatureReportByteLength != 91) continue;
+        if (m.mi >= 0) {
+            wchar_t mi[8];
+            wsprintfW(mi, L"mi_%02x", m.mi);
+            if (!ContainsI(path, mi)) continue;
+        }
+        return i;
+    }
+    return -1;
+}
+
+static HppRx* HppRxFor(DEVINST parent, WORD pid) {
+    for (int i = 0; i < g_hppCount; ++i)
+        if (g_hpp[i].parent == parent) return &g_hpp[i];
+    if (g_hppCount >= MAX_HPP) return nullptr;
+    HppRx* x = &g_hpp[g_hppCount++];
+    ZeroMemory(x, sizeof(*x));
+    x->parent = parent;
+    x->pid = pid;
+    return x;
+}
+
 static void ScanHid() {
+    g_hppCount = 0;
     GUID hidGuid;
     HidD_GetHidGuid(&hidGuid);
     HDEVINFO set = SetupDiGetClassDevsW(&hidGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
@@ -498,12 +1195,13 @@ static void ScanHid() {
     SP_DEVICE_INTERFACE_DATA ifd = { sizeof(ifd) };
     union { SP_DEVICE_INTERFACE_DETAIL_DATA_W d; BYTE raw[sizeof(DWORD) + 520 * sizeof(wchar_t)]; } det;
     for (DWORD i = 0; SetupDiEnumDeviceInterfaces(set, nullptr, &hidGuid, i, &ifd); ++i) {
+        SP_DEVINFO_DATA dd = { sizeof(dd) };
         det.d.cbSize = sizeof(det.d);
-        if (!SetupDiGetDeviceInterfaceDetailW(set, &ifd, &det.d, sizeof(det), nullptr, nullptr)) continue;
+        if (!SetupDiGetDeviceInterfaceDetailW(set, &ifd, &det.d, sizeof(det), nullptr, &dd)) continue;
         const wchar_t* path = det.d.DevicePath;
-        // Quick filter on the path before opening anything.
-        bool logi = ContainsI(path, L"vid_046d"), s1 = ContainsI(path, L"vid_3554"), s2 = ContainsI(path, L"vid_395a");
-        if (!logi && !s1 && !s2) continue;
+        // Quick filter on the path before opening anything: only the vendors of kHidTable.
+        bool usb = false;
+        if (!VidKnown(PathVid(path, &usb))) continue;
         HANDLE h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
         if (h == INVALID_HANDLE_VALUE) continue;
         HIDD_ATTRIBUTES a = { sizeof(a) };
@@ -513,26 +1211,104 @@ static void ScanHid() {
         if (HidD_GetPreparsedData(h, &pp)) { HidP_GetCaps(pp, &c); HidD_FreePreparsedData(pp); }
         CloseHandle(h);
         if (!okA) continue;
-        wchar_t key[64];
-        if (a.VendorID == 0x046D && c.UsagePage == 0xFF43 && c.Usage == 0x0202) {
-            const wchar_t* name = nullptr;
-            switch (a.ProductID) {
-                case 0x0AA7: name = L"Logitech G PRO"; break;
-                case 0x0AAA: case 0x0ABA: name = L"Logitech G PRO X Wireless"; break;
-                case 0x0AFB: case 0x0AFC: name = L"Logitech G PRO X 2"; break;
-            }
-            if (!name) continue;
-            wsprintfW(key, L"logi_%04x", a.ProductID);
-            AddDev(key, name, path, K_HEADSET, S_LOGI);
-        } else if (a.VendorID == 0x3554 && (a.ProductID == 0xF5F7 || a.ProductID == 0xF5F6) &&
-                   c.UsagePage == 0xFF02 && c.Usage == 0x0002 && c.OutputReportByteLength == 17) {
-            AddDev(L"scyrox", L"Scyrox", path, K_MOUSE, S_SCY1);
-        } else if (a.VendorID == 0x395A && (a.ProductID == 0x000E || a.ProductID == 0x000B || a.ProductID == 0x000C) &&
-                   c.UsagePage == 0xFF00 && c.OutputReportByteLength == 64) {
-            AddDev(L"scyrox", L"Scyrox", path, K_MOUSE, S_SCY2);
+        int e = MatchModel(a, c, path, usb);
+        // HID++ short-report collection: kept next to the long one of the same USB interface.
+        if (e < 0 && a.VendorID == 0x046D && usb && c.UsagePage == 0xFF00 && c.Usage == 0x0001) {
+            HIDP_CAPS lc = c;
+            lc.Usage = 0x0002;
+            int le = MatchModel(a, lc, path, usb);
+            DEVINST parent;
+            if (le >= 0 && kHidTable[le].proto == P_HPP && lstrlenW(path) < 200 &&
+                CM_Get_Parent(&parent, dd.DevInst, 0) == CR_SUCCESS)
+                if (HppRx* x = HppRxFor(parent, a.ProductID)) Copy(x->sht, path, 200);
+            continue;
         }
+        if (e < 0) continue;
+        const HidModel& m = kHidTable[e];
+        const wchar_t* name = m.name;
+        wchar_t key[64];
+        if (m.proto == P_HPP) {
+            DEVINST parent;
+            if (lstrlenW(path) < 200 && CM_Get_Parent(&parent, dd.DevInst, 0) == CR_SUCCESS)
+                if (HppRx* x = HppRxFor(parent, a.ProductID)) Copy(x->lng, path, 200);
+            continue;
+        }
+        if (m.proto == P_RAZER) {
+            const RazerModel* rm = FindRazer(a.ProductID);
+            if (!rm) continue;
+            wchar_t mi[8];
+            wsprintfW(mi, L"mi_%02x", rm->mi);
+            if (!ContainsI(path, mi)) continue;
+            name = rm->name;
+        }
+        if (m.proto == P_LOGI) wsprintfW(key, L"logi_%04x", a.ProductID);  // same keys as Sakvolt 0.1
+        else if (m.proto == P_SCY1 || m.proto == P_SCY2) Copy(key, L"scyrox", 64);
+        else wsprintfW(key, L"hid_%04x_%04x", a.VendorID, a.ProductID);
+        if (KeySeen(key)) continue;  // several matching collections: keep the first one
+        AddDev(key, name, path, m.kind, S_HID, e, a.ProductID);
     }
     SetupDiDestroyDeviceInfoList(set);
+}
+
+// HID++ devices behind the receivers found by ScanHid. A slot is probed until it gives an
+// answer: battery device (added), no battery / empty slot (skipped until the next rescan).
+// A paired device that is off or asleep (HID++ 1.0 error 0x04 / 0x09) is probed again at the
+// next read. Called by the worker before each read: one short exchange per missing device.
+static void HppDiscover() {
+    static const WORD kBatt[3] = { 0x1004, 0x1000, 0x1001 };
+    static const BYTE kType[3] = { HPP_1004, HPP_1000, HPP_1001 };
+    for (int i = 0; i < g_hppCount; ++i) {
+        HppRx& x = g_hpp[i];
+        if (!x.lng[0]) continue;
+        bool rx = (x.pid & 0xFF00) == 0xC500;  // receivers: 0xC5xx, devices index 1..6
+        Hpp p;
+        bool open = false;
+        for (int s = rx ? 1 : 0xFF; s <= (rx ? 6 : 0xFF); ++s) {
+            BYTE bit = (BYTE)(rx ? 1 << s : 1);
+            if (x.skip & bit) continue;
+            wchar_t key[64];
+            wsprintfW(key, L"hpp_%04x_%u", x.pid, s);
+            EnterCriticalSection(&g_lock);
+            bool known = false;
+            for (int k = 0; k < g_devCount; ++k)
+                if (!lstrcmpW(g_dev[k].key, key)) known = true;
+            LeaveCriticalSection(&g_lock);
+            if (known) continue;
+            if (!open) {
+                if (!HppOpen(p, x)) break;
+                open = true;
+            }
+            BYTE idx = 0, type = 0, err = 0;
+            int rc = HPP_OK;
+            for (int f = 0; f < 3 && rc == HPP_OK && !idx; ++f) {
+                rc = HppFeature(p, (BYTE)s, kBatt[f], &idx, &err);
+                type = kType[f];
+            }
+            if (rc == HPP_ERR10 && (err == 0x04 || err == 0x09)) continue;  // paired, off: later
+            if (rc != HPP_OK || !idx) { x.skip |= bit; continue; }
+            // Name and type (feature 0x0005), optional.
+            wchar_t name[64] = L"Logitech";
+            int kind = K_MOUSE;
+            BYTE nf, o[16];
+            if (HppFeature(p, (BYTE)s, 0x0005, &nf, &err) == HPP_OK && nf) {
+                if (HppCall(p, (BYTE)s, nf, 0, 0, 0, o, &err) == HPP_OK) {
+                    int len = Min<int>(o[0], 50), n = 9;
+                    name[8] = L' ';
+                    for (int k = 0; k < len; k += 16) {
+                        if (HppCall(p, (BYTE)s, nf, 1, (BYTE)k, 0, o, &err) != HPP_OK) break;
+                        for (int j = 0; j < 16 && k + j < len && o[j] >= 0x20 && o[j] < 0x7F; ++j) name[n++] = o[j];
+                    }
+                    name[n > 9 ? n : 8] = 0;
+                }
+                // 0 keyboard, 2 numpad, 3 mouse, 4 trackpad, 5 trackball, 8 headset, 11 joystick, 12 gamepad
+                if (HppCall(p, (BYTE)s, nf, 2, 0, 0, o, &err) == HPP_OK)
+                    kind = o[0] == 0 || o[0] == 2 ? K_KEYBOARD : o[0] == 8 ? K_HEADSET
+                         : o[0] == 11 || o[0] == 12 ? K_GAMEPAD : o[0] >= 3 && o[0] <= 5 ? K_MOUSE : K_OTHER;
+            }
+            AddDev(key, name, x.lng, kind, S_HPP, i, x.pid, (BYTE)s, idx, type);
+        }
+        if (open) HppClose(p);
+    }
 }
 
 static bool DevNodeName(DEVINST di, wchar_t* out, ULONG cch) {
@@ -556,12 +1332,6 @@ static void BtKey(const wchar_t* id, wchar_t* key) {
     wchar_t addr[13];
     lstrcpynW(addr, a, 13);
     wsprintfW(key, L"bt_%s", addr);
-}
-
-static bool KeySeen(const wchar_t* key) {
-    for (int k = 0; k < g_devCount; ++k)
-        if (g_dev[k].seen && !lstrcmpW(g_dev[k].key, key)) return true;
-    return false;
 }
 
 static void ScanGatt() {
@@ -616,6 +1386,12 @@ static void Rescan() {
     LeaveCriticalSection(&g_lock);
 
     ScanHid();
+    // HID++ devices stay while their receiver is there (asleep or not).
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < g_devCount; ++i)
+        for (int k = 0; k < g_hppCount && g_dev[i].src == S_HPP; ++k)
+            if (!lstrcmpW(g_dev[i].path, g_hpp[k].lng)) g_dev[i].seen = true;
+    LeaveCriticalSection(&g_lock);
     ScanPnp();   // before GATT: the Windows value is free, GATT is left for other BLE devices
     ScanGatt();
 
@@ -644,8 +1420,24 @@ static void Rescan() {
     LeaveCriticalSection(&g_lock);
 }
 
+static Reading ReadHid(const Dev& d) {
+    const HidModel& m = kHidTable[d.ent];
+    switch (m.proto) {
+        case P_LOGI:    return ReadLogitech(d.path, kLogiHs[m.arg]);
+        case P_SCY1:    return ReadScyrox1(d.path);
+        case P_SCY2:    return ReadScyrox2(d.path);
+        case P_CORSAIR: return ReadCorsair(d.path);
+        case P_RAZER:   return ReadRazer(d.path, d.pid);
+        case P_PS:      return ReadPlayStation(d.path, m.arg != 0, d.pid);
+        case P_HX_CLOUD2: case P_HX_ALPHA: case P_HX_ALPHA2: return ReadHyperX(d.path, m.proto);
+        default:        return ReadSteelSeries(d.path, m.proto, m.arg);
+    }
+}
+
 // Returns true if a present device has never given a value yet.
 static bool PollAll() {
+    HppDiscover();
+
     Dev snap[MAX_DEV];
     EnterCriticalSection(&g_lock);
     int n = g_devCount;
@@ -659,9 +1451,8 @@ static bool PollAll() {
         if (d.nextTry && (LONG)(d.nextTry - now) > 0) continue;
         Reading r = { -1, false, false };
         switch (d.src) {
-            case S_LOGI:   r = ReadLogitech(d.path); break;
-            case S_SCY1:   r = ReadScyrox1(d.path); break;
-            case S_SCY2:   r = ReadScyrox2(d.path); break;
+            case S_HID:    r = ReadHid(d); break;
+            case S_HPP:    r = ReadHpp(d); break;
             case S_GATT:   r = ReadGatt(d.path); break;
             case S_PNP:    r = ReadPnp(d.path); break;
             case S_XINPUT: r = ReadXInput(d.path[0] - '0'); break;
@@ -671,14 +1462,18 @@ static bool PollAll() {
         if (r.ok) {
             d.pct = r.pct;
             d.charging = r.charging;
-            d.approx = d.src == S_XINPUT;
+            d.approx = r.approx;
         } else if (d.src == S_GATT) {
             d.nextTry = GetTickCount() + 5 * 60000;  // BLE device away: leave it alone for 5 min
         } else if (d.src == S_PNP && r.pct >= 0) {
             d.pct = r.pct;  // disconnected: last value known to Windows, shown greyed out
             d.charging = false;
         }
-        if (!r.ok && d.pct < 0 && d.src != S_GATT && d.src != S_PNP) pending = true;
+        // Faster retry (15 s) only for the devices of Sakvolt 0.1 (Logitech headsets, Scyrox, XInput).
+        if (!r.ok && d.pct < 0) {
+            int p = d.src == S_HID ? kHidTable[d.ent].proto : -1;
+            if (p == P_LOGI || p == P_SCY1 || p == P_SCY2 || d.src == S_XINPUT) pending = true;
+        }
     }
 
     EnterCriticalSection(&g_lock);
@@ -1034,6 +1829,8 @@ static void ShowMenu() {
     AppendMenuW(m, MF_STRING, ID_REFRESH, TR(L"Actualiser", L"Refresh"));
     AppendMenuW(m, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), ID_AUTOSTART, TR(L"Lancer au d\x00E9marrage", L"Start with Windows"));
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, ID_UNINSTALL, TR(L"D\x00E9sinstaller", L"Uninstall"));
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_QUIT, TR(L"Quitter", L"Quit"));
 
     POINT pt;
@@ -1051,6 +1848,19 @@ static void ShowMenu() {
 
     // Fallback if the hook could not be set: the command arrives here, the menu is already closed.
     if (cmd == ID_QUIT) DestroyWindow(g_main);
+    else if (cmd == ID_UNINSTALL) {
+        if (MessageBoxW(g_main, TR(L"Supprimer Sakvolt de ce PC ?\n\nIl ne se lancera plus au d\x00E9marrage et ses r\x00E9glages seront effac\x00E9s.",
+                                   L"Remove Sakvolt from this PC?\n\nIt will no longer start with Windows and its settings will be erased."),
+                        kAppName, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND) != IDYES) return;
+        if (!Uninstall()) {
+            wchar_t exe[MAX_PATH], msg[MAX_PATH + 200];
+            GetModuleFileNameW(nullptr, exe, MAX_PATH);
+            wsprintfW(msg, TR(L"Sakvolt est d\x00E9sinstall\x00E9, mais le fichier n'a pas pu \x00EAtre supprim\x00E9. Supprimez-le \x00E0 la main :\n\n%s",
+                              L"Sakvolt is uninstalled, but the file could not be deleted. Delete it by hand:\n\n%s"), exe);
+            MessageBoxW(g_main, msg, kAppName, MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+        }
+        DestroyWindow(g_main);
+    }
     else if (cmd == ID_REFRESH) { InterlockedExchange(&g_rescan, 1); SetEvent(g_evWake); }
     else if (cmd == ID_AUTOSTART) SetAutostart(!AutostartEnabled());
     else if (cmd >= ID_DEV0 && cmd < ID_DEV0 + n) { SetHidden(snap[cmd - ID_DEV0].key, !IsHidden(snap[cmd - ID_DEV0].key)); Render(true); }

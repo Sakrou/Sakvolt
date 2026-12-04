@@ -18,20 +18,28 @@ On first launch, Windows may show "Windows protected your PC" (the program is no
 
 ## Ultra light
 
-- A single 55 KB file, no installation.
+- A single 75 KB file, no installation.
 - About 2 MB of memory and 0 % CPU: it reads the batteries once a minute, then sleeps.
 - Does not use the graphics card.
 
 ## Supported devices
 
-| Device | Examples |
+| Brand | Devices |
 | --- | --- |
-| Logitech wireless headsets (Lightspeed dongle) | G PRO, G PRO X Wireless, G PRO X 2 |
+| Logitech headsets (Lightspeed dongle) | G PRO, G PRO X Wireless, G PRO X 2, G533, G535, G633, G635, G733, G933, G935 |
+| Logitech mice and keyboards (Lightspeed, Unifying or Bolt receiver) | G PRO Wireless, PRO X Superlight 1 and 2, G502 / G703 / G903 Lightspeed, G305, MX Master, MX Anywhere, MX Keys... any model whose battery Logitech software shows |
+| SteelSeries headsets | Arctis 1 Wireless, Arctis 7, 7X, 7P, Arctis 7+, Arctis 9, Arctis Pro Wireless, Arctis Nova 3 Wireless, Nova 5, Nova 7 (all versions), Nova Pro Wireless, Nova Pro Omni |
+| HyperX headsets | Cloud II Wireless, Cloud Alpha Wireless, Cloud Alpha 2 Wireless |
+| Corsair headsets | VOID Wireless family, HS70 Wireless and similar models |
+| Razer wireless mice | Viper Ultimate, Viper V2 / V3 / V4 Pro, Viper V3 HyperSpeed, Viper Mini SE, DeathAdder V2 / V3 / V4 Pro, DeathAdder V3 HyperSpeed, Basilisk Ultimate, Basilisk V3 Pro, Basilisk X / V3 X HyperSpeed, Cobra Pro, Naga Pro, Naga V2 Pro, Orochi V2, Atheris, Pro Click, Mamba, Lancehead |
 | Scyrox mice (8K dongle) | V6, V8, V6S, V8S |
+| PlayStation controllers | DualSense, DualSense Edge, DualShock 4 (USB, Bluetooth, Sony wireless adapter) |
 | Xbox controllers over Bluetooth | Xbox Series, Xbox One |
 | Bluetooth devices known to Windows | Those whose battery Windows shows in Settings > Bluetooth |
 
-More brands are coming in the next versions.
+Sakvolt only asks devices for their battery level: it never changes a setting.
+
+PlayStation controllers over Bluetooth: Windows only receives the battery level once an app such as Steam or DS4Windows is using the controller. Sakvolt can do it itself, but some games then stop seeing the controller until it reconnects, so this is off by default. To turn it on, create a DWORD value `PlayStationBluetooth` = `1` in `HKEY_CURRENT_USER\Software\Sakvolt`.
 
 ## How to use
 
@@ -50,8 +58,8 @@ Open the Registry Editor, go to `HKEY_CURRENT_USER\Software\Sakvolt`, create a D
 
 ## Uninstall
 
-Untick "Start with Windows", click **Quit**, then delete `Sakvolt.exe`.
+Menu > **Uninstall**, one click: Sakvolt no longer starts with Windows, its settings are erased and the file deletes itself.
 
 ## Thanks
 
-Battery protocols thanks to [HeadsetControl](https://github.com/Sapd/HeadsetControl), [ScyroxTray](https://github.com/zzy6-a/ScyroxTray) and [BateriaPerifericos](https://github.com/ApidriuC/BateriaPerifericos).
+Battery protocols thanks to [HeadsetControl](https://github.com/Sapd/HeadsetControl), [ScyroxTray](https://github.com/zzy6-a/ScyroxTray), [BateriaPerifericos](https://github.com/ApidriuC/BateriaPerifericos), [openrazer](https://github.com/openrazer/openrazer), [Solaar](https://github.com/pwr-Solaar/Solaar) and the Linux kernel drivers `hid-playstation` and `hid-logitech-hidpp`. Their protocol facts were used; the code is Sakvolt's own.
