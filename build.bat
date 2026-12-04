@@ -1,6 +1,6 @@
 @echo off
-rem Compilation avec Visual Studio (lancer depuis "x64 Native Tools Command Prompt").
-rem Sakvolt.exe est cree a la racine du projet ; bin\ ne sert qu'aux fichiers temporaires.
+rem Visual Studio build (run from "x64 Native Tools Command Prompt").
+rem Sakvolt.exe is written to the project root; bin\ only holds temporary files.
 cd /d "%~dp0"
 if not exist bin mkdir bin
 rc /nologo /fo bin\app.res res\app.rc || exit /b 1

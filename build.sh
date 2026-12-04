@@ -1,6 +1,6 @@
 #!/bin/sh
-# Compilation mingw-w64 : croisee depuis Linux, ou sous Windows avec w64devkit (D:\Tools\w64devkit).
-# Exe statique : aucune DLL a fournir, Sakvolt.exe est cree a la racine du projet.
+# mingw-w64 build: cross-compile from Linux, or on Windows with w64devkit.
+# Static exe, no DLL to ship: Sakvolt.exe is written to the project root.
 set -e
 cd "$(dirname "$0")"
 mkdir -p bin

@@ -1,55 +1,57 @@
 # Sakvolt
 
-La batterie de ton casque, de ta souris et de ta manette, toujours visible dans la barre des tâches de Windows 11, juste à gauche de la flèche « ^ ».
+The battery of your headset, mouse and controller, always visible in the Windows 11 taskbar, right next to the "^" arrow.
 
 ```
  🎧 30%   🖱 93%   🎮 70%   ^
 ```
 
-Plus besoin d'ouvrir le logiciel de chaque marque pour savoir s'il faut recharger.
+No need to open each brand's software to know when to recharge.
 
-## Télécharger
+## Download
 
-1. Va dans **Releases** (à droite de cette page) et prends la dernière version.
-2. Télécharge `Sakvolt.exe` et range-le où tu veux.
-3. Double-clique dessus. C'est tout : rien à installer.
+1. Open **Releases** (on the right of this page) and pick the latest version.
+2. Download `Sakvolt.exe` and put it wherever you like.
+3. Double-click it. That's it: nothing to install.
 
-Au premier lancement, Windows peut afficher « Windows a protégé votre ordinateur » (le programme n'est pas signé). Clique sur **Informations complémentaires**, puis **Exécuter quand même**.
+On first launch, Windows may show "Windows protected your PC" (the program is not signed). Click **More info**, then **Run anyway**.
 
-## Ultra léger
+## Ultra light
 
-- Un seul fichier de 55 Ko, aucune installation.
-- Environ 2 Mo de mémoire, processeur à 0 % : il lit les batteries une fois par minute puis dort.
-- N'utilise pas la carte graphique.
+- A single 55 KB file, no installation.
+- About 2 MB of memory and 0 % CPU: it reads the batteries once a minute, then sleeps.
+- Does not use the graphics card.
 
-## Appareils compatibles
+## Supported devices
 
-| Appareil | Exemples |
+| Device | Examples |
 | --- | --- |
-| Casques Logitech sans fil (dongle Lightspeed) | G PRO, G PRO X Wireless, G PRO X 2 |
-| Souris Scyrox (dongle 8K) | V6, V8, V6S, V8S |
-| Manettes Xbox en Bluetooth | Manette Xbox Series, Xbox One |
-| Appareils Bluetooth connus de Windows | Ceux dont Windows affiche la batterie dans Paramètres > Bluetooth |
+| Logitech wireless headsets (Lightspeed dongle) | G PRO, G PRO X Wireless, G PRO X 2 |
+| Scyrox mice (8K dongle) | V6, V8, V6S, V8S |
+| Xbox controllers over Bluetooth | Xbox Series, Xbox One |
+| Bluetooth devices known to Windows | Those whose battery Windows shows in Settings > Bluetooth |
 
-D'autres marques arrivent dans les prochaines versions.
+More brands are coming in the next versions.
 
-## Utilisation
+## How to use
 
-- **Clic sur le widget** : la liste de tes appareils avec leur batterie. Coche ou décoche ceux à afficher.
-- **Survol** : le détail (en charge, en veille).
-- **Gris** : l'appareil est en veille, c'est la dernière valeur connue.
-- **Rouge** : 15 % ou moins, pense à recharger.
-- **Éclair** : en charge.
-- **Lancer au démarrage** : dans le menu, pour l'avoir à chaque allumage du PC.
+- **Click the widget**: your devices and their battery. Tick or untick the ones to display.
+- **Hover**: details (charging, asleep).
+- **Grey**: the device is asleep, this is the last known value.
+- **Red**: 15 % or less, time to recharge.
+- **Lightning bolt**: charging.
+- **Start with Windows**: in the menu, to have it every time the PC starts.
 
-## Le widget n'est pas bien placé ?
+The menu is in French on a French Windows, in English otherwise.
 
-Ouvre l'Éditeur du Registre, va dans `HKEY_CURRENT_USER\Software\Sakvolt`, crée une valeur DWORD `OffsetX` avec le décalage en pixels (négatif pour aller à gauche), puis relance Sakvolt.
+## Widget in the wrong place?
 
-## Désinstaller
+Open the Registry Editor, go to `HKEY_CURRENT_USER\Software\Sakvolt`, create a DWORD value `OffsetX` with the shift in pixels (negative to move left), then restart Sakvolt.
 
-Décoche « Lancer au démarrage », clique sur **Quitter**, puis supprime `Sakvolt.exe`.
+## Uninstall
 
-## Merci
+Untick "Start with Windows", click **Quit**, then delete `Sakvolt.exe`.
 
-Protocoles batterie grâce à [HeadsetControl](https://github.com/Sapd/HeadsetControl), [ScyroxTray](https://github.com/zzy6-a/ScyroxTray) et [BateriaPerifericos](https://github.com/ApidriuC/BateriaPerifericos).
+## Thanks
+
+Battery protocols thanks to [HeadsetControl](https://github.com/Sapd/HeadsetControl), [ScyroxTray](https://github.com/zzy6-a/ScyroxTray) and [BateriaPerifericos](https://github.com/ApidriuC/BateriaPerifericos).

@@ -1,22 +1,22 @@
-// Sakvolt - batterie des peripheriques sans fil dans la barre des taches Windows 11.
+// Sakvolt - wireless device battery levels in the Windows 11 taskbar.
 //
-// Objectif : le minimum absolu de RAM / CPU / GPU.
-//  - Win32 pur, pas de framework, pas de STL, pas d'exceptions, pas d'allocation dynamique
-//    (sauf le bitmap du widget).
-//  - Deux threads : le thread UI ne fait que dessiner (il ne bloque jamais, car sa file
-//    d'entree est attachee a celle d'explorer.exe via la fenetre enfant de la barre des
-//    taches) ; le thread "worker" fait les entrees/sorties HID / Bluetooth puis dort.
-//  - Interrogation toutes les 60 s (15 s tant qu'un appareil present n'a pas encore repondu),
-//    reveil immediat sur branchement / debranchement d'un appareil HID.
-//  - Redessin uniquement quand une valeur affichee change.
+// Goal: the absolute minimum of RAM / CPU / GPU.
+//  - Pure Win32: no framework, no STL, no exceptions, no dynamic allocation
+//    (except the widget bitmap).
+//  - Two threads: the UI thread only draws (it must never block, because its input queue
+//    is attached to explorer.exe's through the taskbar child window); the "worker" thread
+//    does the HID / Bluetooth I/O, then sleeps.
+//  - Polls every 60 s (15 s while a present device has not answered yet),
+//    wakes up immediately when a HID device is plugged in or removed.
+//  - Redraws only when a displayed value changes.
 //
-// Appareils geres :
-//  - Casques Logitech G PRO / PRO X / PRO X 2 (dongle Lightspeed, HID++ tension -> %).
-//  - Souris Scyrox V6/V8 (VID 3554) et V6S/V8S (VID 395A) via le dongle 8K.
-//  - Tout appareil Bluetooth LE exposant le "Battery Service" GATT (0x180F) : manettes Xbox
-//    recentes, souris, claviers, casques BLE...
-//  - Appareils Bluetooth classiques dont Windows connait la batterie (propriete PnP).
-//  - Repli XInput (niveau approximatif) pour une manette Xbox non trouvee autrement.
+// Supported devices:
+//  - Logitech G PRO / PRO X / PRO X 2 headsets (Lightspeed dongle, HID++ voltage -> %).
+//  - Scyrox V6/V8 (VID 3554) and V6S/V8S (VID 395A) mice through the 8K dongle.
+//  - Any Bluetooth LE device exposing the GATT "Battery Service" (0x180F): recent Xbox
+//    controllers, mice, keyboards, BLE headsets...
+//  - Classic Bluetooth devices whose battery Windows knows (PnP property).
+//  - XInput fallback (approximate level) for an Xbox controller not found otherwise.
 
 #define WIN32_LEAN_AND_MEAN
 #ifndef UNICODE
@@ -39,11 +39,15 @@ extern "C" {
 #include <xinput.h>
 #include <uxtheme.h>
 
+// UI language: French if Windows is in French, English otherwise.
+static bool g_fr;
+#define TR(fr, en) (g_fr ? (fr) : (en))
+
 template <class T> static inline T Min(T a, T b) { return a < b ? a : b; }
 template <class T> static inline T Max(T a, T b) { return a > b ? a : b; }
 
 // ---------------------------------------------------------------------------------------
-// Constantes
+// Constants
 // ---------------------------------------------------------------------------------------
 
 static const wchar_t kAppName[]   = L"Sakvolt";
@@ -56,7 +60,7 @@ enum { POLL_MS = 60000, POLL_PENDING_MS = 15000, POS_CHECK_MS = 3000 };
 enum { MAX_DEV = 16 };
 
 enum Kind { K_HEADSET, K_MOUSE, K_KEYBOARD, K_GAMEPAD, K_OTHER };
-// Glyphes de la police Segoe Fluent Icons (identiques dans Segoe MDL2 Assets).
+// Segoe Fluent Icons glyphs (same code points in Segoe MDL2 Assets).
 static const wchar_t kGlyph[] = { 0xE7F6, 0xE962, 0xE765, 0xE7FC, 0xE702 };
 static const wchar_t kBolt = 0xE945;
 
@@ -65,21 +69,21 @@ enum Src { S_LOGI, S_SCY1, S_SCY2, S_GATT, S_PNP, S_XINPUT };
 enum { ID_REFRESH = 1, ID_AUTOSTART, ID_QUIT, ID_DEV0 = 100 };
 
 // ---------------------------------------------------------------------------------------
-// Etat partage
+// Shared state
 // ---------------------------------------------------------------------------------------
 
 struct Dev {
-    wchar_t key[64];     // identifiant stable (masquage dans le registre)
-    wchar_t name[64];    // nom affiche
-    wchar_t path[260];   // chemin d'interface (HID / GATT) ou ID d'instance (PnP)
+    wchar_t key[64];     // stable id (used to hide it, in the registry)
+    wchar_t name[64];    // display name
+    wchar_t path[260];   // interface path (HID / GATT) or instance ID (PnP)
     int     kind;
     int     src;
-    int     pct;         // -1 = jamais lu
-    bool    approx;      // valeur approximative (XInput)
+    int     pct;         // -1 = never read
+    bool    approx;      // approximate value (XInput)
     bool    charging;
-    bool    online;      // derniere lecture reussie
-    bool    seen;        // marque pendant un rescan
-    DWORD   nextTry;     // GetTickCount() avant lequel on ne reessaie pas (BLE absent)
+    bool    online;      // last read succeeded
+    bool    seen;        // marked during a rescan
+    DWORD   nextTry;     // GetTickCount() before which we do not retry (BLE device away)
 };
 
 static CRITICAL_SECTION g_lock;
@@ -94,7 +98,7 @@ static HWND  g_main, g_bar, g_tray, g_tip;
 static UINT  g_msgTaskbarCreated;
 
 // ---------------------------------------------------------------------------------------
-// Petits utilitaires (sans CRT)
+// Small helpers (no CRT)
 // ---------------------------------------------------------------------------------------
 
 static void Copy(wchar_t* d, const wchar_t* s, int n) { lstrcpynW(d, s, n); }
@@ -118,7 +122,7 @@ static int KindFromName(const wchar_t* n) {
     return K_OTHER;
 }
 
-// Interpolation lineaire sur une table tension (mV, decroissante) -> pourcentage.
+// Linear interpolation on a voltage table (mV, descending) -> percentage.
 static int Interp(const int* mv, const int* pct, int n, int v) {
     if (v >= mv[0]) return pct[0];
     for (int i = 0; i < n - 1; ++i)
@@ -172,7 +176,7 @@ static void SetAutostart(bool on) {
 }
 
 // ---------------------------------------------------------------------------------------
-// HID : entrees/sorties avec delai (overlapped)
+// HID: I/O with timeout (overlapped)
 // ---------------------------------------------------------------------------------------
 
 struct Hid {
@@ -201,7 +205,7 @@ static void HidClose(Hid& d) {
     CloseHandle(d.h);
 }
 
-// Envoie un rapport de sortie (longueur ajustee a celle du descripteur).
+// Sends an output report (length padded to the descriptor's).
 static bool HidWrite(Hid& d, const BYTE* data, DWORD len) {
     BYTE buf[128] = {};
     DWORD n = d.outLen ? d.outLen : len;
@@ -218,7 +222,7 @@ static bool HidWrite(Hid& d, const BYTE* data, DWORD len) {
     return GetOverlappedResult(d.h, &ov, &done, FALSE) && done == n;
 }
 
-// Lit des rapports d'entree jusqu'a ce que match() accepte, ou jusqu'au delai.
+// Reads input reports until match() accepts one, or until the timeout.
 template <class F>
 static bool HidReadMatch(Hid& d, BYTE* buf, DWORD cap, DWORD timeoutMs, F match) {
     DWORD n = d.inLen ? Min<DWORD>(d.inLen, cap) : cap;
@@ -242,13 +246,13 @@ static bool HidReadMatch(Hid& d, BYTE* buf, DWORD cap, DWORD timeoutMs, F match)
 }
 
 // ---------------------------------------------------------------------------------------
-// Fournisseurs de batterie
+// Battery providers
 // ---------------------------------------------------------------------------------------
 
 struct Reading { int pct; bool charging; bool ok; };
 
-// Logitech G PRO / PRO X / PRO X 2 : HID++ "long" (0x11), fonction 0x06 0x0D -> tension.
-// Protocole et calibrage repris de HeadsetControl (Sapd/HeadsetControl, GPL-3.0).
+// Logitech G PRO / PRO X / PRO X 2: HID++ "long" (0x11), function 0x06 0x0D -> voltage.
+// Protocol and calibration from HeadsetControl (Sapd/HeadsetControl, GPL-3.0).
 static Reading ReadLogitech(const wchar_t* path) {
     Reading r = { -1, false, false };
     Hid d;
@@ -260,8 +264,8 @@ static Reading ReadLogitech(const wchar_t* path) {
             return n >= 7 && b[0] == 0x11 && b[1] == 0xFF && ((b[2] == 0x06 && b[3] == 0x0D) || b[2] == 0xFF);
         })) {
         if (rx[2] != 0xFF) {
-            // Courbe de decharge officielle de Logitech (G Hub : pro_headset/pro_x_wireless_headset_battery.xml,
-            // PID 0x0ABA), ramenee a 15 points. La table de HeadsetControl etait trop pessimiste sous 50 %.
+            // Official Logitech discharge curve (G Hub: pro_headset/pro_x_wireless_headset_battery.xml,
+            // PID 0x0ABA), reduced to 15 points. HeadsetControl's table was too pessimistic below 50 %.
             static const int mv[]  = { 4102, 4046, 3993, 3915, 3838, 3789, 3758, 3736, 3707, 3661, 3644, 3548, 3426, 3343, 3293 };
             static const int pct[] = {  100,   95,   90,   80,   70,   60,   50,   40,   30,   20,   15,   10,    5,    2,    0 };
             int v = (rx[4] << 8) | rx[5];
@@ -271,15 +275,15 @@ static Reading ReadLogitech(const wchar_t* path) {
                 r.ok = true;
             }
         }
-        // b[2] == 0xFF : dongle present mais casque eteint.
+        // b[2] == 0xFF: dongle present but headset off.
     }
     HidClose(d);
     return r;
 }
 
-// Scyrox V6/V8 (1re generation, VID 3554) : rapport 0x08 de 17 octets, somme des 17 octets = 0x55.
-// Reponse a 0x04 : [6] = % firmware, [7] = sur USB, [8..9] = tension mV (big-endian).
-// Table tension -> % de l'appli officielle (reprise de ApidriuC/BateriaPerifericos et
+// Scyrox V6/V8 (1st gen, VID 3554): 17-byte report 0x08, the 17 bytes sum to 0x55.
+// Answer to 0x04: [6] = firmware %, [7] = on USB, [8..9] = voltage in mV (big-endian).
+// Voltage -> % table from the official app (taken from ApidriuC/BateriaPerifericos and
 // zzy6-a/ScyroxTray).
 static int ScyroxCurve(int mv) {
     static const int c[] = { 3050, 3420, 3480, 3540, 3600, 3660, 3720, 3760, 3800, 3840, 3880,
@@ -313,18 +317,18 @@ static Reading ReadScyrox1(const wchar_t* path) {
         if (fw > 100) continue;
         bool usb = rx[7] != 0;
         int mv = (rx[8] << 8) | rx[9];
-        // Sur USB la tension monte avec le courant de charge : on retire ~35 mV.
+        // On USB the charging current raises the voltage: subtract ~35 mV.
         r.pct = mv == 0 ? fw : usb ? (fw >= 100 ? 100 : ScyroxCurve(mv - 35)) : ScyroxCurve(mv);
         r.charging = usb && r.pct < 100;
         r.ok = true;
     }
-    // Pas de reponse : souris en veille / eteinte (le dongle, lui, est la).
+    // No answer: mouse asleep / off (the dongle itself is there).
     HidClose(d);
     return r;
 }
 
-// Scyrox V6S/V8S (2e generation, VID 395A) : rapport 0x08 de 64 octets, somme en dernier octet.
-// Commande [0x2E, 0x00, 0x03] -> [4] = %, [5] = en charge, [6] = connectee.
+// Scyrox V6S/V8S (2nd gen, VID 395A): 64-byte report 0x08, checksum in the last byte.
+// Command [0x2E, 0x00, 0x03] -> [4] = %, [5] = charging, [6] = connected.
 static Reading ReadScyrox2(const wchar_t* path) {
     Reading r = { -1, false, false };
     Hid d;
@@ -344,9 +348,9 @@ static Reading ReadScyrox2(const wchar_t* path) {
     return r;
 }
 
-// --- Bluetooth LE : Battery Service GATT (0x180F), caracteristique Battery Level (0x2A19) ---
-// API Win32 de BluetoothApis.dll, chargee a la demande (declarations minimales, absentes
-// des en-tetes MinGW).
+// --- Bluetooth LE: GATT Battery Service (0x180F), Battery Level characteristic (0x2A19) ---
+// Win32 API from BluetoothApis.dll, loaded on demand (minimal declarations, missing
+// from the MinGW headers).
 
 struct BTH_LE_UUID { BOOLEAN IsShortUuid; union { USHORT ShortUuid; GUID LongUuid; } Value; };
 struct BTH_LE_GATT_SERVICE { BTH_LE_UUID ServiceUuid; USHORT AttributeHandle; };
@@ -406,14 +410,14 @@ static Reading ReadGatt(const wchar_t* path) {
     return r;
 }
 
-// --- Bluetooth (classique et LE) : batterie connue de Windows (propriete PnP du peripherique) ---
-// C'est la valeur qu'affiche Parametres > Bluetooth. Lecture dans le cache PnP : aucune I/O radio.
-// Les manettes Xbox en BLE passent par la : le pilote HID garde le service GATT 0x180F pour lui.
+// --- Bluetooth (classic and LE): battery known to Windows (device PnP property) ---
+// It is the value shown in Settings > Bluetooth. Read from the PnP cache: no radio I/O.
+// BLE Xbox controllers go through here: the HID driver keeps the GATT 0x180F service to itself.
 static const DEVPROPKEY kBtBatteryKey = { { 0x104EA319, 0x6EE2, 0x4701, { 0xBD, 0x47, 0x8D, 0xDB, 0xF4, 0x25, 0xBB, 0xE5 } }, 2 };
-// Booleen "connecte" pose par la pile Bluetooth sur le noeud BTHENUM / BTHLE\DEV_xxx.
+// "Connected" boolean set by the Bluetooth stack on the BTHENUM / BTHLE\DEV_xxx node.
 static const DEVPROPKEY kBtConnectedKey = { { 0x83DA6326, 0x97A6, 0x4088, { 0x94, 0x53, 0xA1, 0x92, 0x3F, 0x57, 0x3B, 0x29 } }, 15 };
 
-// pct = derniere valeur connue de Windows ; ok = appareil connecte (sinon : en veille, valeur grisee).
+// pct = last value known to Windows; ok = device connected (otherwise asleep, value greyed out).
 static Reading ReadPnp(const wchar_t* instanceId) {
     Reading r = { -1, false, false };
     DEVINST di;
@@ -424,14 +428,14 @@ static Reading ReadPnp(const wchar_t* instanceId) {
     if (CM_Get_DevNode_PropertyW(di, &kBtBatteryKey, &t, &v, &sz, 0) != CR_SUCCESS || t != DEVPROP_TYPE_BYTE || v > 100)
         return r;
     r.pct = v;
-    DEVPROP_BOOLEAN c = DEVPROP_TRUE;  // propriete absente : on considere l'appareil connecte
+    DEVPROP_BOOLEAN c = DEVPROP_TRUE;  // property missing: treat the device as connected
     sz = sizeof(c);
     CM_Get_DevNode_PropertyW(di, &kBtConnectedKey, &t, (PBYTE)&c, &sz, 0);
     r.ok = c != DEVPROP_FALSE;
     return r;
 }
 
-// --- XInput (repli) : niveau grossier vide / faible / moyen / plein ---
+// --- XInput (fallback): coarse level empty / low / medium / full ---
 typedef DWORD (WINAPI* PFN_XBatt)(DWORD, BYTE, XINPUT_BATTERY_INFORMATION*);
 static PFN_XBatt pXBatt;
 
@@ -453,7 +457,7 @@ static Reading ReadXInput(int index) {
 }
 
 // ---------------------------------------------------------------------------------------
-// Decouverte des appareils (thread worker uniquement, sous g_lock pour les ecritures)
+// Device discovery (worker thread only, writes under g_lock)
 // ---------------------------------------------------------------------------------------
 
 static Dev* FindOrAdd(const wchar_t* key) {
@@ -497,7 +501,7 @@ static void ScanHid() {
         det.d.cbSize = sizeof(det.d);
         if (!SetupDiGetDeviceInterfaceDetailW(set, &ifd, &det.d, sizeof(det), nullptr, nullptr)) continue;
         const wchar_t* path = det.d.DevicePath;
-        // Filtre rapide sur le chemin avant toute ouverture.
+        // Quick filter on the path before opening anything.
         bool logi = ContainsI(path, L"vid_046d"), s1 = ContainsI(path, L"vid_3554"), s2 = ContainsI(path, L"vid_395a");
         if (!logi && !s1 && !s2) continue;
         HANDLE h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -539,9 +543,9 @@ static bool DevNodeName(DEVINST di, wchar_t* out, ULONG cch) {
     return CM_Get_DevNode_PropertyW(di, &DEVPKEY_NAME, &t, (PBYTE)out, &sz, 0) == CR_SUCCESS;
 }
 
-// Cle stable d'un appareil Bluetooth : son adresse, prise dans l'ID d'instance.
-// BTHLE\DEV_14CB6595F798\...  ou  BTHENUM\{...}\7&...&0&0022486C1A2B_C00000000
-// Deux appareils de meme nom (ex. deux manettes Xbox appairees) restent distincts.
+// Stable key of a Bluetooth device: its address, taken from the instance ID.
+// BTHLE\DEV_14CB6595F798\...  or  BTHENUM\{...}\7&...&0&0022486C1A2B_C00000000
+// Two devices with the same name (e.g. two paired Xbox controllers) stay separate.
 static void BtKey(const wchar_t* id, wchar_t* key) {
     const wchar_t* a = nullptr;
     for (const wchar_t* p = id; *p; ++p) {
@@ -569,7 +573,7 @@ static void ScanGatt() {
         SP_DEVINFO_DATA dd = { sizeof(dd) };
         det.d.cbSize = sizeof(det.d);
         if (!SetupDiGetDeviceInterfaceDetailW(set, &ifd, &det.d, sizeof(det), nullptr, &dd)) continue;
-        // Le service GATT est un enfant du noeud BTHLE\DEV_xxx qui porte le nom de l'appareil.
+        // The GATT service is a child of the BTHLE\DEV_xxx node that holds the device name.
         wchar_t name[64] = L"Bluetooth", id[260];
         DEVINST parent;
         bool hasParent = CM_Get_Parent(&parent, dd.DevInst, 0) == CR_SUCCESS;
@@ -578,7 +582,7 @@ static void ScanGatt() {
         if (CM_Get_Device_IDW(hasParent ? parent : dd.DevInst, id, 260, 0) != CR_SUCCESS) continue;
         wchar_t key[64];
         BtKey(id, key);
-        if (KeySeen(key)) continue;  // deja couvert par la propriete PnP (moins couteux)
+        if (KeySeen(key)) continue;  // already covered by the PnP property (cheaper)
         AddDev(key, name, det.d.DevicePath, KindFromName(name), S_GATT);
     }
     SetupDiDestroyDeviceInfoList(set);
@@ -599,7 +603,7 @@ static void ScanPnp() {
             if (CM_Get_Device_IDW(dd.DevInst, id, 260, 0) != CR_SUCCESS) continue;
             DevNodeName(dd.DevInst, name, 64);
             wchar_t key[64];
-            BtKey(id, key);  // meme cle que GATT : un seul appareil si les deux existent
+            BtKey(id, key);  // same key as GATT: a single device if both exist
             if (!KeySeen(key)) AddDev(key, name, id, KindFromName(name), S_PNP);
         }
         SetupDiDestroyDeviceInfoList(set);
@@ -612,7 +616,7 @@ static void Rescan() {
     LeaveCriticalSection(&g_lock);
 
     ScanHid();
-    ScanPnp();   // avant GATT : la valeur de Windows est gratuite, GATT reste pour les autres BLE
+    ScanPnp();   // before GATT: the Windows value is free, GATT is left for other BLE devices
     ScanGatt();
 
     EnterCriticalSection(&g_lock);
@@ -623,7 +627,7 @@ static void Rescan() {
             wchar_t key[16];
             wsprintfW(key, L"xinput_%d", i);
             if (Dev* d = FindOrAdd(key)) {
-                Copy(d->name, L"Manette Xbox", 64);
+                Copy(d->name, TR(L"Manette Xbox", L"Xbox controller"), 64);
                 d->kind = K_GAMEPAD;
                 d->src = S_XINPUT;
                 d->path[0] = (wchar_t)('0' + i);
@@ -632,7 +636,7 @@ static void Rescan() {
             }
         }
     }
-    // Retire ce qui a disparu.
+    // Remove what has disappeared.
     int w = 0;
     for (int i = 0; i < g_devCount; ++i)
         if (g_dev[i].seen) g_dev[w++] = g_dev[i];
@@ -640,7 +644,7 @@ static void Rescan() {
     LeaveCriticalSection(&g_lock);
 }
 
-// Retourne true si un appareil present n'a encore jamais donne de valeur.
+// Returns true if a present device has never given a value yet.
 static bool PollAll() {
     Dev snap[MAX_DEV];
     EnterCriticalSection(&g_lock);
@@ -669,9 +673,9 @@ static bool PollAll() {
             d.charging = r.charging;
             d.approx = d.src == S_XINPUT;
         } else if (d.src == S_GATT) {
-            d.nextTry = GetTickCount() + 5 * 60000;  // appareil BLE absent : on le laisse tranquille 5 min
+            d.nextTry = GetTickCount() + 5 * 60000;  // BLE device away: leave it alone for 5 min
         } else if (d.src == S_PNP && r.pct >= 0) {
-            d.pct = r.pct;  // deconnecte : derniere valeur connue de Windows, affichee grisee
+            d.pct = r.pct;  // disconnected: last value known to Windows, shown greyed out
             d.charging = false;
         }
         if (!r.ok && d.pct < 0 && d.src != S_GATT && d.src != S_PNP) pending = true;
@@ -695,13 +699,13 @@ static DWORD WINAPI Worker(void*) {
     HANDLE evs[2] = { g_evQuit, g_evWake };
     for (;;) {
         if (InterlockedExchange(&g_rescan, 0)) {
-            // Laisse le temps a Windows de finir d'installer l'interface qui vient d'arriver.
+            // Give Windows time to finish installing the interface that just arrived.
             if (WaitForSingleObject(g_evQuit, 1500) == WAIT_OBJECT_0) break;
             Rescan();
         }
         bool pending = PollAll();
         PostMessageW(g_main, WM_APP_UPDATE, 0, 0);
-        // Rend les pages inutilisees au systeme entre deux lectures.
+        // Give unused pages back to the system between two reads.
         SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
         if (WaitForMultipleObjects(2, evs, FALSE, pending ? POLL_PENDING_MS : POLL_MS) == WAIT_OBJECT_0) break;
     }
@@ -709,7 +713,7 @@ static DWORD WINAPI Worker(void*) {
 }
 
 // ---------------------------------------------------------------------------------------
-// Widget de la barre des taches
+// Taskbar widget
 // ---------------------------------------------------------------------------------------
 
 struct Item { int kind; wchar_t text[8]; bool bolt; bool dim; COLORREF color; int x0, x1; };
@@ -719,7 +723,7 @@ static int   g_itemCount;
 static wchar_t g_lastSig[256];
 static UINT  g_dpi;
 static HFONT g_fIcon, g_fText, g_fPad;
-static bool  g_padEmoji;  // manette dessinee avec le U+1F3AE de Segoe UI Emoji (contour facon Xbox)
+static bool  g_padEmoji;  // controller drawn with U+1F3AE from Segoe UI Emoji (Xbox-like outline)
 static bool  g_light;
 static RECT  g_lastPos;
 
@@ -755,8 +759,8 @@ static void EnsureFonts() {
     if (g_fPad) DeleteObject(g_fPad);
     g_fIcon = MakeFont(L"Segoe Fluent Icons", L"Segoe MDL2 Assets", MulDiv(16, dpi, 96));
     g_fText = MakeFont(L"Segoe UI Variable Text", L"Segoe UI", MulDiv(13, dpi, 96));
-    // GDI rend la police emoji en monochrome : on obtient le contour de manette moderne,
-    // dans le meme style trait que le casque et la souris de Segoe Fluent.
+    // GDI renders the emoji font in monochrome: we get the modern controller outline,
+    // in the same line style as the Segoe Fluent headset and mouse.
     g_fPad = MakeFont(L"Segoe UI Emoji", nullptr, MulDiv(16, dpi, 96));
     HDC dc = GetDC(nullptr);
     HGDIOBJ old = SelectObject(dc, g_fPad);
@@ -767,7 +771,7 @@ static void EnsureFonts() {
     g_padEmoji = !lstrcmpiW(got, L"Segoe UI Emoji");
 }
 
-// Police et texte de l'icone d'un type d'appareil.
+// Font and text of a device type's icon.
 static const wchar_t kPadEmoji[] = { 0xD83C, 0xDFAE, 0 };  // U+1F3AE
 static HFONT IconFont(int kind) { return kind == K_GAMEPAD && g_padEmoji ? g_fPad : g_fIcon; }
 static const wchar_t* IconText(int kind, int* len) {
@@ -776,7 +780,7 @@ static const wchar_t* IconText(int kind, int* len) {
     return &kGlyph[kind];
 }
 
-// Construit la liste a afficher. Renvoie false si rien n'a change depuis le dernier rendu.
+// Builds the list to display. Returns false if nothing changed since the last render.
 static bool BuildItems() {
     static const int order[] = { K_HEADSET, K_MOUSE, K_KEYBOARD, K_GAMEPAD, K_OTHER };
     wchar_t sig[256];
@@ -837,7 +841,7 @@ static void Render(bool force) {
     HDC dc = CreateCompatibleDC(sdc);
     ReleaseDC(nullptr, sdc);
 
-    // Mesure.
+    // Measure.
     int w = pad;
     for (int i = 0; i < g_itemCount; ++i) {
         Item& it = g_items[i];
@@ -868,7 +872,7 @@ static void Render(bool force) {
     if (!bmp) { DeleteDC(dc); return; }
     HGDIOBJ oldBmp = SelectObject(dc, bmp);
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, RGB(255, 255, 255));  // masque blanc sur noir, colore ensuite
+    SetTextColor(dc, RGB(255, 255, 255));  // white-on-black mask, coloured afterwards
 
     for (int i = 0; i < g_itemCount; ++i) {
         Item& it = g_items[i];
@@ -895,7 +899,7 @@ static void Render(bool force) {
     }
     GdiFlush();
 
-    // Masque -> pixels premultiplies. Alpha minimum 1 pour que le fond reste cliquable.
+    // Mask -> premultiplied pixels. Minimum alpha 1 so the background stays clickable.
     for (int y = 0; y < h; ++y) {
         BYTE* row = px + y * w * 4;
         int idx = 0;
@@ -932,8 +936,8 @@ static void UpdateTooltip() {
     for (int i = 0; i < g_devCount && n < 900; ++i) {
         Dev& d = g_dev[i];
         if (d.pct < 0) continue;
-        n += wsprintfW(text + n, L"%s%s : %s%d %%%s%s", n ? L"\r\n" : L"", d.name, d.approx ? L"~" : L"", d.pct,
-                       d.charging ? L" (en charge)" : L"", d.online ? L"" : L" (en veille)");
+        n += wsprintfW(text + n, TR(L"%s%s : %s%d %%%s%s", L"%s%s: %s%d %%%s%s"), n ? L"\r\n" : L"", d.name, d.approx ? L"~" : L"", d.pct,
+                       d.charging ? TR(L" (en charge)", L" (charging)") : L"", d.online ? L"" : TR(L" (en veille)", L" (asleep)"));
     }
     LeaveCriticalSection(&g_lock);
     if (!n) Copy(text, kAppName, 1024);
@@ -945,7 +949,7 @@ static void UpdateTooltip() {
 }
 
 // ---------------------------------------------------------------------------------------
-// Menu contextuel (menu natif Windows 11, theme sombre/clair du systeme)
+// Context menu (native Windows 11 menu, system dark/light theme)
 // ---------------------------------------------------------------------------------------
 
 typedef int  (WINAPI* PFN_SetPreferredAppMode)(int);
@@ -955,17 +959,17 @@ typedef bool (WINAPI* PFN_AllowDarkModeForWindow)(HWND, bool);
 static void EnableDarkMenus(HWND hwnd) {
     HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!ux) return;
-    // Exports non documentes (par ordinal), stables depuis Windows 10 1903.
+    // Undocumented exports (by ordinal), stable since Windows 10 1903.
     auto setMode = (PFN_SetPreferredAppMode)GetProcAddress(ux, MAKEINTRESOURCEA(135));
     auto flush = (PFN_FlushMenuThemes)GetProcAddress(ux, MAKEINTRESOURCEA(136));
     auto allow = (PFN_AllowDarkModeForWindow)GetProcAddress(ux, MAKEINTRESOURCEA(133));
-    if (setMode) setMode(1);  // AllowDark : suit le theme systeme
+    if (setMode) setMode(1);  // AllowDark: follows the system theme
     if (allow) allow(hwnd, true);
     if (flush) flush();
 }
 
-// Menu ouvert : les cases a cocher (appareils, demarrage) basculent sans refermer le menu.
-// Un hook WH_MSGFILTER intercepte le clic / Entree / Espace sur ces lignes pendant la boucle modale.
+// Menu open: the check boxes (devices, startup) toggle without closing the menu.
+// A WH_MSGFILTER hook catches click / Enter / Space on those lines during the modal loop.
 static HMENU g_menu;
 static HHOOK g_menuHook;
 static wchar_t g_menuKeys[MAX_DEV][64];
@@ -978,7 +982,7 @@ static bool ToggleMenuItem(UINT id) {
         SetAutostart(on);
     } else if (id >= ID_DEV0 && id < (UINT)(ID_DEV0 + g_menuKeyCount)) {
         const wchar_t* key = g_menuKeys[id - ID_DEV0];
-        on = IsHidden(key);  // masque -> devient affiche
+        on = IsHidden(key);  // hidden -> becomes shown
         SetHidden(key, !on);
         Render(true);
     } else {
@@ -1000,7 +1004,7 @@ static LRESULT CALLBACK MenuHook(int code, WPARAM wp, LPARAM lp) {
             for (int i = 0; i < cnt; ++i)
                 if (GetMenuState(g_menu, i, MF_BYPOSITION) & MF_HILITE) { pos = i; break; }
         }
-        if (pos >= 0 && ToggleMenuItem(GetMenuItemID(g_menu, pos))) return TRUE;  // avale : le menu reste ouvert
+        if (pos >= 0 && ToggleMenuItem(GetMenuItemID(g_menu, pos))) return TRUE;  // swallowed: the menu stays open
     }
     return CallNextHookEx(g_menuHook, code, wp, lp);
 }
@@ -1019,18 +1023,18 @@ static void ShowMenu() {
     for (int i = 0; i < n; ++i) {
         Dev& d = snap[i];
         wchar_t line[128];
-        if (d.pct < 0) wsprintfW(line, L"%s\t%s", d.name, d.online ? L"..." : L"hors ligne");
+        if (d.pct < 0) wsprintfW(line, L"%s\t%s", d.name, d.online ? L"..." : TR(L"hors ligne", L"offline"));
         else wsprintfW(line, L"%s\t%s%d %%%s", d.name, d.approx ? L"~" : L"", d.pct,
-                       d.charging ? L" \x26A1" : d.online ? L"" : L" (veille)");
+                       d.charging ? L" \x26A1" : d.online ? L"" : TR(L" (veille)", L" (asleep)"));
         AppendMenuW(m, MF_STRING | (IsHidden(d.key) ? 0 : MF_CHECKED), ID_DEV0 + i, line);
         ++shown;
     }
-    if (!shown) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Aucun appareil d\x00E9tect\x00E9");
+    if (!shown) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, TR(L"Aucun appareil d\x00E9tect\x00E9", L"No device found"));
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, ID_REFRESH, L"Actualiser");
-    AppendMenuW(m, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), ID_AUTOSTART, L"Lancer au d\x00E9marrage");
+    AppendMenuW(m, MF_STRING, ID_REFRESH, TR(L"Actualiser", L"Refresh"));
+    AppendMenuW(m, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), ID_AUTOSTART, TR(L"Lancer au d\x00E9marrage", L"Start with Windows"));
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, ID_QUIT, L"Quitter");
+    AppendMenuW(m, MF_STRING, ID_QUIT, TR(L"Quitter", L"Quit"));
 
     POINT pt;
     GetCursorPos(&pt);
@@ -1045,7 +1049,7 @@ static void ShowMenu() {
     PostMessageW(g_main, WM_NULL, 0, 0);
     DestroyMenu(m);
 
-    // Repli si le hook n'a pas pu etre pose : la commande arrive ici, le menu est deja ferme.
+    // Fallback if the hook could not be set: the command arrives here, the menu is already closed.
     if (cmd == ID_QUIT) DestroyWindow(g_main);
     else if (cmd == ID_REFRESH) { InterlockedExchange(&g_rescan, 1); SetEvent(g_evWake); }
     else if (cmd == ID_AUTOSTART) SetAutostart(!AutostartEnabled());
@@ -1053,7 +1057,7 @@ static void ShowMenu() {
 }
 
 // ---------------------------------------------------------------------------------------
-// Fenetres
+// Windows
 // ---------------------------------------------------------------------------------------
 
 static LRESULT CALLBACK BarProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1089,7 +1093,7 @@ static void AttachToTaskbar() {
 }
 
 static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == g_msgTaskbarCreated && msg) {  // explorer.exe a redemarre
+    if (msg == g_msgTaskbarCreated && msg) {  // explorer.exe restarted
         g_dpi = 0;
         AttachToTaskbar();
         return 0;
@@ -1131,6 +1135,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
 
     g_inst = inst;
+    g_fr = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_FRENCH;
     InitializeCriticalSection(&g_lock);
     g_evWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_evQuit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
