@@ -135,15 +135,6 @@ static int KindFromName(const wchar_t* n) {
     return K_OTHER;
 }
 
-// Linear interpolation on a voltage table (mV, descending) -> percentage.
-static int Interp(const int* mv, const int* pct, int n, int v) {
-    if (v >= mv[0]) return pct[0];
-    for (int i = 0; i < n - 1; ++i)
-        if (v >= mv[i + 1])
-            return pct[i + 1] + (v - mv[i + 1]) * (pct[i] - pct[i + 1]) / (mv[i] - mv[i + 1]);
-    return pct[n - 1];
-}
-
 static DWORD RegGetDword(const wchar_t* name, DWORD def) {
     DWORD v = def, sz = sizeof(v);
     RegGetValueW(HKEY_CURRENT_USER, kRegKey, name, RRF_RT_REG_DWORD, nullptr, &v, &sz);
@@ -294,54 +285,20 @@ static bool HidReadMatch(Hid& d, BYTE* buf, DWORD cap, DWORD timeoutMs, F match)
 // Battery providers
 // ---------------------------------------------------------------------------------------
 
-struct Reading { int pct; bool charging; bool ok; bool approx; };
+// Frame decoders (pure functions, tested by tests/test_decode.cpp).
+#include "decode.h"
 
-// Logitech wireless headsets: HID++ "long" (0x11), device 0xFF, one function -> voltage.
-// [4..5] = mV (big-endian), [6] == 0x03 charging; [2] == 0xFF: dongle present but headset off.
+// Logitech wireless headsets: HID++ long report to device 0xFF, one function -> voltage.
 // Commands and calibrations from HeadsetControl (Sapd/HeadsetControl, GPL-3.0).
-struct Curve { const int* mv; const int* pct; int n; };
-struct LogiHs { BYTE feat, fn; Curve curve; };
-
-// G PRO / PRO X / PRO X 2: official Logitech discharge curve (G Hub:
-// pro_headset/pro_x_wireless_headset_battery.xml, PID 0x0ABA), reduced to 15 points.
-// HeadsetControl's table was too pessimistic below 50 %.
-static const int kProMv[]   = { 4102, 4046, 3993, 3915, 3838, 3789, 3758, 3736, 3707, 3661, 3644, 3548, 3426, 3343, 3293 };
-static const int kProPct[]  = {  100,   95,   90,   80,   70,   60,   50,   40,   30,   20,   15,   10,    5,    2,    0 };
-static const int kG533Mv[]  = { 4200, 3850, 3790, 3750, 3680, 3330 };
-static const int kG535Mv[]  = { 4175, 3817, 3766, 3730, 3664, 3310 };
-static const int kG6Pct[]   = {  100,   50,   30,   20,    5,    0 };
-static const int kG633Mv[]  = { 4100, 3950, 3850, 3750, 3650, 3500, 3300, 3150 };
-static const int kG633Pct[] = {  100,   80,   60,   40,   20,   10,    5,    0 };
-
-enum { LH_PRO, LH_G533, LH_G535, LH_G633 };
-static const LogiHs kLogiHs[] = {
-    { 0x06, 0x0D, { kProMv, kProPct, 15 } },
-    { 0x07, 0x01, { kG533Mv, kG6Pct, 6 } },
-    { 0x05, 0x0D, { kG535Mv, kG6Pct, 6 } },
-    { 0x08, 0x0A, { kG633Mv, kG633Pct, 8 } },   // G633 / G635 / G733 / G933 / G935
-};
-
-static Reading ReadLogitech(const wchar_t* path, const LogiHs& m) {
-    Reading r = { -1, false, false };
+static Reading ReadLogitech(const wchar_t* path, const LogiHs& m, int chgFloor) {
+    Reading r = NoReading();
     Hid d;
     if (!HidOpen(d, path)) return r;
     BYTE req[20] = { 0x11, 0xFF, m.feat, m.fn };
     BYTE rx[64];
-    BYTE f = m.feat, fn = m.fn;
     if (HidWrite(d, req, sizeof(req)) &&
-        HidReadMatch(d, rx, sizeof(rx), 600, [f, fn](const BYTE* b, DWORD n) {
-            return n >= 7 && b[0] == 0x11 && b[1] == 0xFF && ((b[2] == f && b[3] == fn) || b[2] == 0xFF);
-        })) {
-        if (rx[2] != 0xFF) {
-            int v = (rx[4] << 8) | rx[5];
-            if (v >= 3000) {
-                r.pct = Interp(m.curve.mv, m.curve.pct, m.curve.n, v);
-                r.charging = rx[6] == 0x03;
-                r.ok = true;
-            }
-        }
-        // b[2] == 0xFF: dongle present but headset off.
-    }
+        HidReadMatch(d, rx, sizeof(rx), 600, [&m](const BYTE* b, DWORD n) { return LogiHsIsAnswer(b, (int)n, m); }))
+        r = DecodeLogiHs(rx, sizeof(rx), m, chgFloor);
     HidClose(d);
     return r;
 }
@@ -367,7 +324,7 @@ static BYTE Scy1Sum(const BYTE* b) {
 }
 
 static Reading ReadScyrox1(const wchar_t* path) {
-    Reading r = { -1, false, false };
+    Reading r = NoReading();
     Hid d;
     if (!HidOpen(d, path)) return r;
     BYTE req[17] = { 0x08, 0x04 };
@@ -395,7 +352,7 @@ static Reading ReadScyrox1(const wchar_t* path) {
 // Scyrox V6S/V8S (2nd gen, VID 395A): 64-byte report 0x08, checksum in the last byte.
 // Command [0x2E, 0x00, 0x03] -> [4] = %, [5] = charging, [6] = connected.
 static Reading ReadScyrox2(const wchar_t* path) {
-    Reading r = { -1, false, false };
+    Reading r = NoReading();
     Hid d;
     if (!HidOpen(d, path)) return r;
     BYTE req[64] = { 0x08, 0x2E, 0x00, 0x03 };
@@ -435,8 +392,6 @@ static int HidAsk(Hid& d, const BYTE* req, DWORD len, BYTE* out, const Want& m) 
     return got;
 }
 
-static int Clamp100(int v) { return v < 0 ? 0 : v > 100 ? 100 : v; }
-
 // Protocols of kHidTable.
 enum Proto {
     P_LOGI,        // Logitech headset, arg = kLogiHs index
@@ -455,70 +410,62 @@ enum Proto {
     P_RAZER,       // Razer mouse (feature report), model in kRazer
     P_PS,          // PlayStation controller, arg 1 = DualSense, 0 = DualShock 4
 };
-enum { NV_7PLUS, NV_7_STEPS, NV_7_PCT, NV_5 };
 
-// --- SteelSeries (Arctis, Nova). Facts from HeadsetControl. ---
+// --- SteelSeries (Arctis, Nova). Facts from HeadsetControl and the Linux driver. ---
 static Reading ReadSteelSeries(const wchar_t* path, int proto, int arg) {
-    Reading r = { -1, false, false };
+    Reading r = NoReading();
     Hid d;
     if (!HidOpen(d, path)) return r;
     BYTE b[128];
     const Want any = { 1, { -1, -1, -1, -1 }, {} };
+    auto echo = [](BYTE a, BYTE c) { return Want{ 2, { 0, 1, -1, -1 }, { a, c } }; };
     int n;
     switch (proto) {
-        case P_SS_LEGACY: {
-            BYTE req[2] = { 0x06, (BYTE)(arg ? 0x18 : 0x12) };
-            n = HidAsk(d, req, 2, b, any);
-            if (arg == 0 && n >= 4 && b[2] != 0x01) { r.pct = Clamp100(b[3]); r.ok = true; }  // [2] == 1: offline
-            if (arg == 1 && n >= 3) { r.pct = Clamp100(b[2]); r.ok = true; }
+        case P_SS_LEGACY:
+            if (arg == 0) {  // Arctis 1 / 7X / 7P
+                BYTE req[2] = { 0x06, 0x12 };
+                n = HidAsk(d, req, 2, b, echo(0x06, 0x12));
+                r = DecodeArctis1(b, n);
+            } else {         // Arctis 7: link state first, the battery byte is stale when off
+                BYTE req[2] = { 0x06, 0x14 };   // (2019 model, Linux driver; no answer: ask anyway)
+                n = HidAsk(d, req, 2, b, echo(0x06, 0x14));
+                if (n > 0 && !Arctis7Linked(b, n)) break;
+                req[1] = 0x18;
+                n = HidAsk(d, req, 2, b, echo(0x06, 0x18));
+                r = DecodeArctis7(b, n);
+            }
             break;
-        }
-        case P_SS_A9: {  // [3] = 0x64..0x9A, [4] == 1 charging
+        case P_SS_A9: {
             BYTE req[2] = { 0x00, 0x20 };
             n = HidAsk(d, req, 2, b, any);
-            if (n >= 5) { r.pct = Clamp100((b[3] - 0x64) * 100 / (0x9A - 0x64)); r.charging = b[4] == 0x01; r.ok = true; }
+            r = DecodeArctis9(b, n);
             break;
         }
-        case P_SS_PROWL: {  // 0x41 0xAA: [0] == 2 offline; 0x40 0xAA: [0] = 0..4
+        case P_SS_PROWL: {
             BYTE req[2] = { 0x41, 0xAA };
             n = HidAsk(d, req, 2, b, any);
-            if (n >= 1 && b[0] != 0x02) {
-                req[0] = 0x40;
-                n = HidAsk(d, req, 2, b, any);
-                if (n >= 1 && b[0] <= 4) { r.pct = b[0] * 25; r.ok = true; }
-            }
+            if (!ArctisProOnline(b, n)) break;
+            req[0] = 0x40;
+            n = HidAsk(d, req, 2, b, any);
+            r = DecodeArctisPro(b, n);
             break;
         }
-        case P_SS_NOVA: {  // 0x00 0xB0 -> status report starting with 0xB0
+        case P_SS_NOVA: {
             BYTE req[2] = { 0x00, 0xB0 };
             n = HidAsk(d, req, 2, b, Want{ 5, { 0, -1, -1, -1 }, { 0xB0 } });
-            if (n < 5) break;
-            if (arg == NV_7PLUS) {
-                if (b[1] == 0x01) break;  // headset offline
-                r.pct = Clamp100(b[2] * 25);
-                r.charging = b[3] == 0x01;
-            } else if (arg == NV_5) {
-                if (b[1] == 0x02) break;
-                r.pct = Clamp100(b[3]);
-                r.charging = b[4] == 0x01;
-            } else {
-                if (b[3] == 0x00) break;
-                r.pct = Clamp100(arg == NV_7_STEPS ? b[2] * 25 : b[2]);
-                r.charging = b[3] == 0x01 || b[3] == 0x02;
-            }
-            r.ok = true;
+            r = DecodeNova(b, n, arg);
             break;
         }
-        case P_SS_NOVAPRO: {  // [6] = 0..8, [15]: 1 offline, 2 charging by cable
+        case P_SS_NOVAPRO: {
             BYTE req[2] = { 0x06, 0xB0 };
-            n = HidAsk(d, req, 2, b, any);
-            if (n >= 16 && b[15] != 0x01) { r.pct = Clamp100(b[6] * 100 / 8); r.charging = b[15] == 0x02; r.ok = true; }
+            n = HidAsk(d, req, 2, b, echo(0x06, 0xB0));
+            r = DecodeNovaPro(b, n);
             break;
         }
-        case P_SS_OMNI: {  // 0x01 0xB0 -> [6] = %, [15]: 1 offline, 2 charging
+        case P_SS_OMNI: {
             BYTE req[2] = { 0x01, 0xB0 };
-            n = HidAsk(d, req, 2, b, Want{ 16, { 0, 1, -1, -1 }, { 0x01, 0xB0 } });
-            if (n >= 16 && b[15] != 0x01 && b[6] <= 100) { r.pct = b[6]; r.charging = b[15] == 0x02; r.ok = true; }
+            n = HidAsk(d, req, 2, b, echo(0x01, 0xB0));
+            r = DecodeNovaOmni(b, n);
             break;
         }
     }
@@ -528,44 +475,42 @@ static Reading ReadSteelSeries(const wchar_t* path, int proto, int arg) {
 
 // --- HyperX Cloud. Facts from HeadsetControl. ---
 static Reading ReadHyperX(const wchar_t* path, int proto) {
-    Reading r = { -1, false, false };
+    Reading r = NoReading();
     Hid d;
     if (!HidOpen(d, path)) return r;
-    BYTE b[128];
+    BYTE b[128], c[128];
+    int n, m;
     if (proto == P_HX_CLOUD2) {
-        // 06 FF BB cmd: 0x02 -> [7] = %, 0x03 -> [4] == 1 charging.
         BYTE req[52] = { 0x06, 0xFF, 0xBB, 0x02 };
         auto is = [](BYTE cmd) { return Want{ 8, { 0, 1, 2, 3 }, { 0x06, 0xFF, 0xBB, cmd } }; };
-        if (HidAsk(d, req, sizeof(req), b, is(0x02)) > 0 && b[7] <= 100) {
-            r.pct = b[7];
-            r.ok = true;
-            req[3] = 0x03;
-            if (HidAsk(d, req, sizeof(req), b, is(0x03)) > 0) r.charging = b[4] == 0x01;
-        }
+        n = HidAsk(d, req, sizeof(req), b, is(0x02));
+        req[3] = 0x03;
+        m = n > 0 ? HidAsk(d, req, sizeof(req), c, is(0x03)) : -1;
+        r = DecodeHxCloud2(b, n, c, m);
     } else if (proto == P_HX_ALPHA) {
-        // 21 BB cmd: 0x03 -> [3] == 1 offline, 0x0C -> [3] == 1 charging, 0x0B -> [3] = %.
         BYTE req[31] = { 0x21, 0xBB, 0x03 };
         auto is = [](BYTE cmd) { return Want{ 4, { 0, 2, -1, -1 }, { 0x21, cmd } }; };
-        if (HidAsk(d, req, sizeof(req), b, is(0x03)) > 0 && b[3] != 0x01) {
+        n = HidAsk(d, req, sizeof(req), b, is(0x03));
+        if (HxAlphaOnline(b, n)) {
             req[2] = 0x0C;
-            bool chg = HidAsk(d, req, sizeof(req), b, is(0x0C)) > 0 && b[3] == 0x01;
-            req[2] = 0x0B;
-            if (HidAsk(d, req, sizeof(req), b, is(0x0B)) > 0 && b[3] <= 100) { r.pct = b[3]; r.charging = chg; r.ok = true; }
+            n = HidAsk(d, req, sizeof(req), b, is(0x0C));
+            if (HxAlphaCharging(b, n)) {
+                r = Value(-1, true);  // no level while charging: the last one stays
+            } else {
+                req[2] = 0x0B;
+                n = HidAsk(d, req, sizeof(req), b, is(0x0B));
+                r = DecodeHxAlpha(b, n);
+            }
         }
     } else if (proto == P_HX_ALPHA2) {
-        // Request [cmd, sub] -> reply [cmd + 1, sub, ...]. 0x52 0x01: [2] == 0 headset not
-        // connected. 0x50 0x02: [2] = %, [3] == 1 charging.
+        // Request [cmd, sub] -> reply [cmd + 1, sub, ...], picked out of unrelated traffic.
         BYTE req[64] = { 0x52, 0x01 };
-        if (HidAsk(d, req, sizeof(req), b, Want{ 4, { 0, 1, -1, -1 }, { 0x53, 0x01 } }) > 0 &&
-            b[2] != 0x00) {
+        n = HidAsk(d, req, sizeof(req), b, Want{ 3, { 0, 1, -1, -1 }, { 0x53, 0x01 } });
+        if (HxAlpha2Online(b, n)) {
             req[0] = 0x50;
             req[1] = 0x02;
-            if (HidAsk(d, req, sizeof(req), b, Want{ 4, { 0, 1, -1, -1 }, { 0x51, 0x02 } }) > 0 &&
-                b[2] <= 100) {
-                r.pct = b[2];
-                r.charging = b[3] == 0x01;
-                r.ok = true;
-            }
+            n = HidAsk(d, req, sizeof(req), b, Want{ 4, { 0, 1, -1, -1 }, { 0x51, 0x02 } });
+            r = DecodeHxAlpha2(b, n);
         }
     }
     HidClose(d);
@@ -573,20 +518,13 @@ static Reading ReadHyperX(const wchar_t* path, int proto) {
 }
 
 // --- Corsair VOID / HS (legacy wireless). Facts from HeadsetControl. ---
-// 0xC9 0x64 -> [2] = % (bit 7 = microphone up), [4]: 0 disconnected, 1/2 on battery, 4/5 charging.
 static Reading ReadCorsair(const wchar_t* path) {
-    Reading r = { -1, false, false };
+    Reading r = NoReading();
     Hid d;
     if (!HidOpen(d, path)) return r;
     BYTE req[2] = { 0xC9, 0x64 }, b[128];
-    if (HidAsk(d, req, 2, b, Want{ 5, { 0, -1, -1, -1 }, { 0x64 } }) > 0) {
-        int st = b[4], pct = b[2] & 0x7F;
-        if ((st == 1 || st == 2 || st == 4 || st == 5) && pct <= 100) {
-            r.pct = pct;
-            r.charging = st == 4 || st == 5;
-            r.ok = true;
-        }
-    }
+    int n = HidAsk(d, req, 2, b, Want{ 5, { 0, -1, -1, -1 }, { 0x64 } });
+    r = DecodeCorsair(b, n);
     HidClose(d);
     return r;
 }
@@ -637,6 +575,9 @@ static const RazerModel kRazer[] = {
     { 0x0083, 0xFF, 0,  31, L"Razer Basilisk X HyperSpeed" },
 };
 
+// Mice on AA batteries: no charging state (openrazer answers 0 without asking).
+static const WORD kRazerNoCharge[] = { 0x0062, 0x0094, 0x00E0, 0x009C, 0x00B4, 0x00B8, 0x00B9, 0x00D4, 0x0083 };
+
 static const RazerModel* FindRazer(WORD pid) {
     for (const RazerModel& m : kRazer)
         if (m.pid == pid) return &m;
@@ -657,26 +598,25 @@ static int RazerGet(HANDLE h, const RazerModel& m, BYTE cmd) {
         Sleep(m.waitMs);
         ZeroMemory(a, sizeof(a));
         if (!HidD_GetFeature(h, a, sizeof(a))) return -1;
-        const BYTE* s = a + 1;
-        if (s[6] == 0x07 && s[7] == cmd) {
-            if (s[0] == 0x02) return s[9];  // successful
-            if (s[0] != 0x01) return -1;    // failed / timeout (mouse off) / not supported
-        }
+        int arg1 = -1;
+        int st = RazerAnswer(a + 1, cmd, &arg1);
+        if (st == RZ_OK) return arg1;
+        if (st == RZ_FAIL) return -1;
         Sleep(10);  // busy or mismatched answer: try again
     }
     return -1;
 }
 
 static Reading ReadRazer(const wchar_t* path, WORD pid) {
-    Reading r = { -1, false, false };
+    Reading r = NoReading();
     const RazerModel* m = FindRazer(pid);
     Hid d;
     if (!m || !HidOpen(d, path)) return r;
     int lvl = RazerGet(d.h, *m, 0x80);
     if (lvl >= 0) {
-        r.pct = lvl * 100 / 255;
-        r.charging = RazerGet(d.h, *m, 0x84) == 1;
-        r.ok = true;
+        bool aa = false;
+        for (WORD p : kRazerNoCharge) aa |= p == pid;
+        r = Value(RazerPct(lvl), !aa && RazerGet(d.h, *m, 0x84) == 1);
     }
     HidClose(d);
     return r;
@@ -692,7 +632,7 @@ static Reading ReadRazer(const wchar_t* path, WORD pid) {
 // DualSense status byte: low nibble = level 0..10 (x10 + 5 %), high nibble 0 discharging,
 // 1 charging, 2 full. DualShock 4: low nibble = level, bit 4 = cable plugged (11 = full).
 static Reading ReadPlayStation(const wchar_t* path, bool ds5, WORD pid) {
-    Reading r = { -1, false, false };
+    Reading r = NoReading();
     Hid d;
     if (!HidOpen(d, path)) return r;
     bool usb = ContainsI(path, L"vid_054c");
@@ -706,25 +646,7 @@ static Reading ReadPlayStation(const wchar_t* path, bool ds5, WORD pid) {
         rx[0] = 0x05;  // calibration feature report: the controller then sends its full report
         HidD_GetFeature(d.h, rx, d.featLen);
     }
-    if (got) {
-        int s = rx[ds5 ? (usb ? 53 : 54) : (usb ? 30 : 32)];
-        int lvl = s & 0x0F;
-        if (ds5) {
-            int st = s >> 4;
-            if (st <= 2) {
-                r.pct = st == 2 ? 100 : Min(lvl * 10 + 5, 100);
-                r.charging = st == 1;
-                r.ok = true;
-            }
-        } else if (pid == 0x0BA0 && (rx[31] & 0x04)) {
-            // USB dongle without a controller.
-        } else if (s & 0x10) {
-            if (lvl <= 11) { r.pct = lvl >= 10 ? 100 : lvl * 10 + 5; r.charging = lvl <= 10; r.ok = true; }
-        } else {
-            r.pct = lvl >= 10 ? 100 : lvl * 10 + 5;
-            r.ok = true;
-        }
-    }
+    if (got) r = ds5 ? DecodeDualSense(rx, sizeof(rx), usb) : DecodeDualShock4(rx, sizeof(rx), usb, pid == 0x0BA0);
     HidClose(d);
     return r;
 }
@@ -828,47 +750,16 @@ static int HppFeature(Hpp& p, BYTE dev, WORD id, BYTE* idx, BYTE* err) {
 }
 
 static Reading ReadHpp(const Dev& d) {
-    Reading r = { -1, false, false };
+    Reading r = NoReading();
     const HppRx* x = nullptr;
     for (int i = 0; i < g_hppCount; ++i)
         if (!lstrcmpW(g_hpp[i].lng, d.path)) x = &g_hpp[i];
     Hpp p;
     if (!x || !HppOpen(p, *x)) return r;
     BYTE o[16], err;
-    if (d.ftype == HPP_1004) {
-        // getStatus: [0] = %, [1] = level flags (1 critical, 2 low, 4 good, 8 full),
-        // [2] = 0 discharging, 1 charging, 2 slow charging, 3 full, 4 error.
-        if (HppCall(p, d.slot, d.feat, 1, 0, 0, o, &err) == HPP_OK && o[0] <= 100 && o[2] != 4) {
-            r.pct = o[0];
-            if (!o[0] && o[1]) {  // no percentage: coarse level only
-                r.pct = o[1] & 8 ? 90 : o[1] & 4 ? 50 : o[1] & 2 ? 20 : 5;
-                r.approx = true;
-            }
-            r.charging = o[2] == 1 || o[2] == 2;
-            r.ok = true;
-        }
-    } else if (d.ftype == HPP_1000) {
-        // GetBatteryLevelStatus: [0] = %, [2] = 0 discharging, 1 recharging, 2 almost full,
-        // 3 full, 4 slow recharge, 5 invalid battery, 6 thermal error.
-        if (HppCall(p, d.slot, d.feat, 0, 0, 0, o, &err) == HPP_OK && o[0] <= 100 && o[2] <= 4) {
-            r.pct = o[2] == 3 && !o[0] ? 100 : o[0];
-            r.charging = o[2] == 1 || o[2] == 2 || o[2] == 4;
-            r.ok = true;
-        }
-    } else {
-        // GetBatteryVoltage: [0..1] = mV (big-endian), [2] bit 7 = external power,
-        // bits 0..2 = 0 charging, 1 full. Voltage -> % table from Solaar / Linux.
-        static const int mv[]  = { 4186, 4067, 3989, 3922, 3859, 3811, 3778, 3751, 3717, 3671, 3646, 3579, 3500 };
-        static const int pct[] = {  100,   90,   80,   70,   60,   50,   40,   30,   20,   10,    5,    2,    0 };
-        if (HppCall(p, d.slot, d.feat, 0, 0, 0, o, &err) == HPP_OK) {
-            int v = (o[0] << 8) | o[1];
-            if (v >= 3000 && v <= 5000) {
-                r.pct = Interp(mv, pct, 13, v);
-                r.charging = (o[2] & 0x80) && (o[2] & 0x07) == 0;
-                r.ok = true;
-            }
-        }
-    }
+    BYTE fn = d.ftype == HPP_1004 ? 1 : 0;  // 0x1004 getStatus, 0x1000 / 0x1001 function 0
+    if (HppCall(p, d.slot, d.feat, fn, 0, 0, o, &err) == HPP_OK)
+        r = d.ftype == HPP_1004 ? DecodeHpp1004(o) : d.ftype == HPP_1000 ? DecodeHpp1000(o) : DecodeHpp1001(o);
     HppClose(p);
     return r;
 }
@@ -908,7 +799,7 @@ static bool LoadBleApi() {
 }
 
 static Reading ReadGatt(const wchar_t* path) {
-    Reading r = { -1, false, false };
+    Reading r = NoReading();
     if (!LoadBleApi()) return r;
     HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE)
@@ -944,7 +835,7 @@ static const DEVPROPKEY kBtConnectedKey = { { 0x83DA6326, 0x97A6, 0x4088, { 0x94
 
 // pct = last value known to Windows; ok = device connected (otherwise asleep, value greyed out).
 static Reading ReadPnp(const wchar_t* instanceId) {
-    Reading r = { -1, false, false };
+    Reading r = NoReading();
     DEVINST di;
     if (CM_Locate_DevNodeW(&di, (DEVINSTID_W)instanceId, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) return r;
     DEVPROPTYPE t;
@@ -965,7 +856,7 @@ typedef DWORD (WINAPI* PFN_XBatt)(DWORD, BYTE, XINPUT_BATTERY_INFORMATION*);
 static PFN_XBatt pXBatt;
 
 static Reading ReadXInput(int index) {
-    Reading r = { -1, false, false };
+    Reading r = NoReading();
     if (!pXBatt) {
         HMODULE m = LoadLibraryExW(L"xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (m) pXBatt = (PFN_XBatt)GetProcAddress(m, "XInputGetBatteryInformation");
@@ -1061,7 +952,7 @@ static const WORD kPidArctis9[] = { 0x12C2, 0x12C4, 0 };
 static const WORD kPidArcProW[] = { 0x1290, 0 };
 static const WORD kPidArctis7p[] = { 0x220E, 0x2212, 0x2216, 0x2236, 0 };  // Arctis 7+
 static const WORD kPidNova7s[]  = { 0x2202, 0x2206, 0x220A, 0x223A, 0x227A, 0x22A4, 0 };  // 0..4 steps
-static const WORD kPidNova7p[]  = { 0x22A1, 0x227E, 0x2258, 0x229E, 0x22AD, 0x22A9, 0x22A5, 0x22A7, 0 };  // %
+static const WORD kPidNova7p[]  = { 0x22A1, 0x227E, 0x2258, 0x229E, 0x22AD, 0x22A9, 0x22A5, 0x22A7, 0x2298, 0 };  // %
 static const WORD kPidNova5[]   = { 0x2232, 0x2253, 0 };
 static const WORD kPidNova3P[]  = { 0x2269, 0x226D, 0 };
 static const WORD kPidNovaPro[] = { 0x12E0, 0x12E5, 0 };
@@ -1423,7 +1314,7 @@ static void Rescan() {
 static Reading ReadHid(const Dev& d) {
     const HidModel& m = kHidTable[d.ent];
     switch (m.proto) {
-        case P_LOGI:    return ReadLogitech(d.path, kLogiHs[m.arg]);
+        case P_LOGI:    return ReadLogitech(d.path, kLogiHs[m.arg], d.online && d.charging ? d.pct : -1);
         case P_SCY1:    return ReadScyrox1(d.path);
         case P_SCY2:    return ReadScyrox2(d.path);
         case P_CORSAIR: return ReadCorsair(d.path);
@@ -1449,7 +1340,7 @@ static bool PollAll() {
     for (int i = 0; i < n; ++i) {
         Dev& d = snap[i];
         if (d.nextTry && (LONG)(d.nextTry - now) > 0) continue;
-        Reading r = { -1, false, false };
+        Reading r = NoReading();
         switch (d.src) {
             case S_HID:    r = ReadHid(d); break;
             case S_HPP:    r = ReadHpp(d); break;
@@ -1459,15 +1350,16 @@ static bool PollAll() {
         }
         d.online = r.ok;
         d.nextTry = 0;
+        // No answer: the charging state is unknown. Keeping the old one showed a headset
+        // unplugged then switched off as "charging" for good.
+        d.charging = r.ok && r.charging;
         if (r.ok) {
-            d.pct = r.pct;
-            d.charging = r.charging;
+            if (r.pct >= 0) d.pct = r.pct;  // -1: answered without a level (kept)
             d.approx = r.approx;
         } else if (d.src == S_GATT) {
             d.nextTry = GetTickCount() + 5 * 60000;  // BLE device away: leave it alone for 5 min
         } else if (d.src == S_PNP && r.pct >= 0) {
             d.pct = r.pct;  // disconnected: last value known to Windows, shown greyed out
-            d.charging = false;
         }
         // Faster retry (15 s) only for the devices of Sakvolt 0.1 (Logitech headsets, Scyrox, XInput).
         if (!r.ok && d.pct < 0) {
@@ -1731,7 +1623,7 @@ static void UpdateTooltip() {
     for (int i = 0; i < g_devCount && n < 900; ++i) {
         Dev& d = g_dev[i];
         if (d.pct < 0) continue;
-        n += wsprintfW(text + n, TR(L"%s%s : %s%d %%%s%s", L"%s%s: %s%d %%%s%s"), n ? L"\r\n" : L"", d.name, d.approx ? L"~" : L"", d.pct,
+        n += wsprintfW(text + n, TR(L"%s%s : %s%d %%%s%s", L"%s%s: %s%d%%%s%s"), n ? L"\r\n" : L"", d.name, d.approx ? L"~" : L"", d.pct,
                        d.charging ? TR(L" (en charge)", L" (charging)") : L"", d.online ? L"" : TR(L" (en veille)", L" (asleep)"));
     }
     LeaveCriticalSection(&g_lock);
@@ -1819,7 +1711,7 @@ static void ShowMenu() {
         Dev& d = snap[i];
         wchar_t line[128];
         if (d.pct < 0) wsprintfW(line, L"%s\t%s", d.name, d.online ? L"..." : TR(L"hors ligne", L"offline"));
-        else wsprintfW(line, L"%s\t%s%d %%%s", d.name, d.approx ? L"~" : L"", d.pct,
+        else wsprintfW(line, TR(L"%s\t%s%d %%%s", L"%s\t%s%d%%%s"), d.name, d.approx ? L"~" : L"", d.pct,
                        d.charging ? L" \x26A1" : d.online ? L"" : TR(L" (veille)", L" (asleep)"));
         AppendMenuW(m, MF_STRING | (IsHidden(d.key) ? 0 : MF_CHECKED), ID_DEV0 + i, line);
         ++shown;
