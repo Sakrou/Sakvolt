@@ -1,48 +1,55 @@
 # Sakvolt
 
-Batterie du casque, de la souris et de la manette affichée directement dans la barre des tâches Windows 11, à gauche de la flèche « Afficher les icônes cachées ».
+La batterie de ton casque, de ta souris et de ta manette, toujours visible dans la barre des tâches de Windows 11, juste à gauche de la flèche « ^ ».
 
 ```
  🎧 30%   🖱 93%   🎮 70%   ^
 ```
 
-## Objectif : consommer le moins possible
+Plus besoin d'ouvrir le logiciel de chaque marque pour savoir s'il faut recharger.
 
-- C++ / Win32 pur : pas de framework, pas de STL, pas d'exceptions, aucune DLL hors système. L'exe fait environ 50 Ko.
-- Deux threads. Le thread UI ne fait que dessiner. Le thread worker lit les batteries toutes les 60 s, puis dort.
-- Réveil immédiat quand un appareil HID est branché ou débranché.
-- Le widget n'est redessiné que si une valeur change. GDI uniquement, aucun usage GPU.
-- La mémoire inutilisée est rendue au système après chaque lecture.
+## Télécharger
 
-## Appareils gérés
+1. Va dans **Releases** (à droite de cette page) et prends la dernière version.
+2. Télécharge `Sakvolt.exe` et range-le où tu veux.
+3. Double-clique dessus. C'est tout : rien à installer.
 
-| Appareil | Méthode |
+Au premier lancement, Windows peut afficher « Windows a protégé votre ordinateur » (le programme n'est pas signé). Clique sur **Informations complémentaires**, puis **Exécuter quand même**.
+
+## Ultra léger
+
+- Un seul fichier de 55 Ko, aucune installation.
+- Environ 2 Mo de mémoire, processeur à 0 % : il lit les batteries une fois par minute puis dort.
+- N'utilise pas la carte graphique.
+
+## Appareils compatibles
+
+| Appareil | Exemples |
 | --- | --- |
-| Logitech G PRO / PRO X Wireless / PRO X 2 (dongle Lightspeed) | HID++ : tension convertie en % avec la courbe de décharge de G Hub |
-| Scyrox V6 / V8 (VID 3554) et V6S / V8S (VID 395A), dongle 8K | Protocole constructeur (rapport 0x08) |
-| Manette Xbox en Bluetooth, et tout appareil Bluetooth (classique ou LE) connu de Windows | Propriété PnP de batterie (la valeur de Paramètres > Bluetooth) |
-| Autres appareils Bluetooth LE | Service GATT Battery (0x180F) |
-| Manette Xbox (repli) | XInput, niveau approximatif (`~70%`) |
+| Casques Logitech sans fil (dongle Lightspeed) | G PRO, G PRO X Wireless, G PRO X 2 |
+| Souris Scyrox (dongle 8K) | V6, V8, V6S, V8S |
+| Manettes Xbox en Bluetooth | Manette Xbox Series, Xbox One |
+| Appareils Bluetooth connus de Windows | Ceux dont Windows affiche la batterie dans Paramètres > Bluetooth |
+
+D'autres marques arrivent dans les prochaines versions.
 
 ## Utilisation
 
-- **Clic gauche ou droit** sur le widget : menu (appareils et %, afficher/masquer chacun, Actualiser, Lancer au démarrage, Quitter). Les cases à cocher ne referment pas le menu.
-- **Survol** : infobulle avec le détail (en charge, en veille).
-- Valeur grisée : appareil en veille, dernière valeur connue.
-- Valeur rouge : 15 % ou moins.
-- Éclair : en charge.
+- **Clic sur le widget** : la liste de tes appareils avec leur batterie. Coche ou décoche ceux à afficher.
+- **Survol** : le détail (en charge, en veille).
+- **Gris** : l'appareil est en veille, c'est la dernière valeur connue.
+- **Rouge** : 15 % ou moins, pense à recharger.
+- **Éclair** : en charge.
+- **Lancer au démarrage** : dans le menu, pour l'avoir à chaque allumage du PC.
 
-Si le widget n'est pas exactement à la bonne place, crée la valeur DWORD `OffsetX` (en pixels, négatif pour aller à gauche) dans `HKCU\Software\Sakvolt`, puis redémarre l'appli.
+## Le widget n'est pas bien placé ?
 
-## Compiler
+Ouvre l'Éditeur du Registre, va dans `HKEY_CURRENT_USER\Software\Sakvolt`, crée une valeur DWORD `OffsetX` avec le décalage en pixels (négatif pour aller à gauche), puis relance Sakvolt.
 
-- Windows, [w64devkit](https://github.com/skeeto/w64devkit) : lance `sh build.sh` depuis son shell.
-- Windows, Visual Studio : ouvre « x64 Native Tools Command Prompt », puis lance `build.bat`.
-- Linux, mingw-w64 : lance `./build.sh`.
+## Désinstaller
 
-L'exe est autonome (lié en statique, aucune DLL hors système) : il suffit de copier `Sakvolt.exe`.
+Décoche « Lancer au démarrage », clique sur **Quitter**, puis supprime `Sakvolt.exe`.
 
-## Crédits des protocoles
+## Merci
 
-- Logitech HID++ : [Sapd/HeadsetControl](https://github.com/Sapd/HeadsetControl) ; calibrage : courbe de décharge publiée par Logitech G Hub
-- Scyrox : [zzy6-a/ScyroxTray](https://github.com/zzy6-a/ScyroxTray), [ApidriuC/BateriaPerifericos](https://github.com/ApidriuC/BateriaPerifericos)
+Protocoles batterie grâce à [HeadsetControl](https://github.com/Sapd/HeadsetControl), [ScyroxTray](https://github.com/zzy6-a/ScyroxTray) et [BateriaPerifericos](https://github.com/ApidriuC/BateriaPerifericos).
