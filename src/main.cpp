@@ -953,7 +953,9 @@ static const WORD kPidArcProW[] = { 0x1290, 0 };
 static const WORD kPidArctis7p[] = { 0x220E, 0x2212, 0x2216, 0x2236, 0 };  // Arctis 7+
 static const WORD kPidNova7s[]  = { 0x2202, 0x2206, 0x220A, 0x223A, 0x227A, 0x22A4, 0 };  // 0..4 steps
 static const WORD kPidNova7p[]  = { 0x22A1, 0x227E, 0x2258, 0x229E, 0x22AD, 0x22A9, 0x22A5, 0x22A7, 0x2298, 0 };  // %
-static const WORD kPidNova5[]   = { 0x2232, 0x2253, 0 };
+// Nova 5X (0x2253) left out: the Linux driver reads its battery at [2], HeadsetControl and
+// Linux-Arctis-Manager at [3]. One of the two would show a false %.
+static const WORD kPidNova5[]   = { 0x2232, 0 };
 static const WORD kPidNova3P[]  = { 0x2269, 0x226D, 0 };
 static const WORD kPidNovaPro[] = { 0x12E0, 0x12E5, 0 };
 static const WORD kPidNovaOmni[] = { 0x2290, 0 };
