@@ -8,6 +8,8 @@ The battery of your headset, mouse and controller, always visible in the Windows
 
 No need to open each brand's software to know when to recharge.
 
+> **Still in development.** Some devices may not show up or show a wrong level. If yours doesn't work, please tell me on Twitter / X: [@sakroubtw](https://x.com/sakroubtw) (device name + what you see). Thanks!
+
 ## Download
 
 1. Open **Releases** (on the right of this page) and pick the latest version.
@@ -18,7 +20,7 @@ On first launch, Windows may show "Windows protected your PC" (the program is no
 
 ## Ultra light
 
-- A single 75 KB file, no installation.
+- A single 78 KB file, no installation.
 - About 2 MB of memory and 0 % CPU: it reads the batteries once a minute, then sleeps.
 - Does not use the graphics card.
 
