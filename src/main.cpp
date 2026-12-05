@@ -1368,29 +1368,34 @@ static bool PollAll() {
             int p = d.src == S_HID ? kHidTable[d.ent].proto : -1;
             if (p == P_LOGI || p == P_SCY1 || p == P_SCY2 || d.src == S_XINPUT) pending = true;
         }
-    }
-
-    EnterCriticalSection(&g_lock);
-    for (int i = 0; i < n; ++i)
+        // Commit each device as soon as it answers: a slow one (BLE, Razer wait) no longer
+        // delays the others on screen. The UI only redraws if a shown value changed.
+        EnterCriticalSection(&g_lock);
         for (int k = 0; k < g_devCount; ++k)
-            if (!lstrcmpW(g_dev[k].key, snap[i].key)) {
-                g_dev[k].pct = snap[i].pct;
-                g_dev[k].charging = snap[i].charging;
-                g_dev[k].online = snap[i].online;
-                g_dev[k].approx = snap[i].approx;
-                g_dev[k].nextTry = snap[i].nextTry;
+            if (!lstrcmpW(g_dev[k].key, d.key)) {
+                g_dev[k].pct = d.pct;
+                g_dev[k].charging = d.charging;
+                g_dev[k].online = d.online;
+                g_dev[k].approx = d.approx;
+                g_dev[k].nextTry = d.nextTry;
             }
-    LeaveCriticalSection(&g_lock);
+        LeaveCriticalSection(&g_lock);
+        PostMessageW(g_main, WM_APP_UPDATE, 0, 0);
+    }
     return pending;
 }
 
 static DWORD WINAPI Worker(void*) {
     HANDLE evs[2] = { g_evQuit, g_evWake };
+    bool first = true;
     for (;;) {
         if (InterlockedExchange(&g_rescan, 0)) {
-            // Give Windows time to finish installing the interface that just arrived.
-            if (WaitForSingleObject(g_evQuit, 1500) == WAIT_OBJECT_0) break;
+            // Give Windows time to finish installing the interface that just arrived
+            // (not at startup: nothing is being installed, the widget must show at once).
+            if (!first && WaitForSingleObject(g_evQuit, 1500) == WAIT_OBJECT_0) break;
+            first = false;
             Rescan();
+            PostMessageW(g_main, WM_APP_UPDATE, 0, 0);  // device names first, levels as they come
         }
         bool pending = PollAll();
         PostMessageW(g_main, WM_APP_UPDATE, 0, 0);
