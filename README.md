@@ -30,8 +30,8 @@ On first launch, Windows may show "Windows protected your PC" (the program is no
 | --- | --- |
 | Logitech headsets (Lightspeed dongle) | G PRO, G PRO X Wireless, G PRO X 2, G533, G535, G633, G635, G733, G933, G935 |
 | Logitech mice and keyboards (Lightspeed, Unifying or Bolt receiver) | G PRO Wireless, PRO X Superlight 1 and 2, G502 / G703 / G903 Lightspeed, G305, MX Master, MX Anywhere, MX Keys... any model whose battery Logitech software shows |
-| SteelSeries headsets | Arctis 1 Wireless, Arctis 7, 7X, 7P, Arctis 7+, Arctis 9, Arctis Pro Wireless, Arctis Nova 3 Wireless, Nova 5, Nova 7 (all versions), Nova Pro Wireless, Nova Pro Omni |
-| HyperX headsets | Cloud II Wireless, Cloud Alpha Wireless, Cloud Alpha 2 Wireless |
+| SteelSeries headsets | Arctis 1 Wireless, Arctis 7, 7X, 7P, Arctis 7+, Arctis 9, Arctis Pro Wireless, Arctis Nova 3 Wireless, Nova 5, Nova 7 (all versions), Nova Pro Wireless, Nova Pro Omni, GameBuds, GameBuds X |
+| HyperX headsets | Cloud II Wireless (HP and Kingston), Cloud Flight, Cloud Alpha Wireless, Cloud Alpha 2 Wireless |
 | Corsair headsets | VOID Wireless family, HS70 Wireless and similar models |
 | Razer wireless mice | Viper Ultimate, Viper V2 / V3 / V4 Pro, Viper V3 HyperSpeed, Viper Mini SE, DeathAdder V2 / V3 / V4 Pro, DeathAdder V3 HyperSpeed, Basilisk Ultimate, Basilisk V3 Pro, Basilisk X / V3 X HyperSpeed, Cobra Pro, Naga Pro, Naga V2 Pro, Orochi V2, Atheris, Pro Click, Mamba, Lancehead |
 | Scyrox mice (8K dongle) | V6, V8, V6S, V8S |
@@ -80,4 +80,4 @@ This program will not transfer any information to other networked systems unless
 
 ## Thanks
 
-Battery protocols thanks to [HeadsetControl](https://github.com/Sapd/HeadsetControl), [ScyroxTray](https://github.com/zzy6-a/ScyroxTray), [BateriaPerifericos](https://github.com/ApidriuC/BateriaPerifericos), [openrazer](https://github.com/openrazer/openrazer), [Solaar](https://github.com/pwr-Solaar/Solaar) and the Linux kernel drivers `hid-playstation` and `hid-logitech-hidpp`. Their protocol facts were used; the code is Sakvolt's own.
+Battery protocols thanks to [HeadsetControl](https://github.com/Sapd/HeadsetControl), [HyperHeadset](https://github.com/LennardKittner/HyperHeadset), [Linux-Arctis-Manager](https://github.com/elegos/Linux-Arctis-Manager), [cloud-flight-tray](https://github.com/Tangerinero/cloud-flight-tray), [ScyroxTray](https://github.com/zzy6-a/ScyroxTray), [BateriaPerifericos](https://github.com/ApidriuC/BateriaPerifericos), [openrazer](https://github.com/openrazer/openrazer), [Solaar](https://github.com/pwr-Solaar/Solaar) and the Linux kernel drivers `hid-playstation` and `hid-logitech-hidpp`. Their protocol facts were used; the code is Sakvolt's own.

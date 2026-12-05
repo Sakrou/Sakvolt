@@ -146,9 +146,46 @@ static Reading DecodeNovaOmni(const BYTE* b, int n) {
     return Value(b[6], b[15] == 0x02);
 }
 
+// Arctis GameBuds / GameBuds X dongle: 00 B0 -> [B0 btL btR left right left% right% ...],
+// bud status 0x03 = out of the case and connected (0x02 = docked, off). The lower of the two
+// active buds is shown; no charging state (a docked bud is off). HeadsetControl and
+// Linux-Arctis-Manager agree on this layout.
+static Reading DecodeGameBuds(const BYTE* b, int n) {
+    if (n < 7 || b[0] != 0xB0) return NoReading();
+    int pct = -1;
+    if (b[3] == 0x03 && b[5] <= 100) pct = b[5];
+    if (b[4] == 0x03 && b[6] <= 100 && (pct < 0 || b[6] < pct)) pct = b[6];
+    return pct < 0 ? NoReading() : Value(pct, false);
+}
+
 // ---------------------------------------------------------------------------------------
 // HyperX
 // ---------------------------------------------------------------------------------------
+
+// Cloud II Wireless, Kingston revision (0951:1718): 62-byte request [06 00 02 00 9A 00 00 68
+// 4A 8E 0A 00 00 00 BB cmd]; answer [0B 00 BB cmd ...]. cmd 02: [7] = %, cmd 03: [4] == 1
+// charging (HeadsetControl, HyperHeadset).
+static bool HxKingIs(const BYTE* b, int n, BYTE cmd) { return n >= 8 && b[0] == 0x0B && b[2] == 0xBB && b[3] == cmd; }
+static Reading DecodeHxKing(const BYTE* level, int nl, const BYTE* chg, int nc) {
+    if (!HxKingIs(level, nl, 0x02) || level[7] > 100) return NoReading();
+    return Value(level[7], HxKingIs(chg, nc, 0x03) && chg[4] == 0x01);
+}
+
+// Cloud Flight: 21 FF 05 -> [21 FF 05 hi lo], raw value hi:lo (big-endian). 0 = headset off
+// (cloud-flight-tray). Above 0x100B = charging, no level (HeadsetControl; HyperHeadset and
+// cloud-flight-tray agree from 0x1014). Level: the HyperHeadset step table, top end moved to
+// 4096 as measured by cloud-flight-tray (3970..4093 held at 100 % for hours otherwise).
+static const int kFlightMv[]  = { 4096, 3960, 3940, 3910, 3890, 3860, 3840, 3824, 3804, 3794, 3784,
+                                  3774, 3764, 3754, 3744, 3732, 3704, 3674, 3584, 3328, 3200 };
+static const int kFlightPct[] = {  100,   95,   90,   85,   80,   75,   70,   65,   60,   55,   50,
+                                    45,   40,   35,   30,   25,   20,   15,   10,    5,    0 };
+static Reading DecodeHxFlight(const BYTE* b, int n) {
+    if (n < 5 || b[0] != 0x21 || b[1] != 0xFF || b[2] != 0x05) return NoReading();
+    int v = (b[3] << 8) | b[4];
+    if (!v) return NoReading();
+    if (v > 0x100B) return Value(-1, true);  // charging: no level, the last one stays
+    return Value(Interp(kFlightMv, kFlightPct, 21, v), false);
+}
 
 // Cloud II Wireless: 06 FF BB 02 -> [06 FF BB 02 .. [7] = %]; 06 FF BB 03 -> [4] == 1 charging.
 static bool HxCloud2Is(const BYTE* b, int n, BYTE cmd) { return n >= 8 && b[0] == 0x06 && b[1] == 0xFF && b[2] == 0xBB && b[3] == cmd; }

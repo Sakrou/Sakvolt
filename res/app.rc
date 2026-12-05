@@ -5,8 +5,8 @@ CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
 // File details shown by Windows (Properties > Details) and read by antivirus engines.
 // Keep the version in step with the release tag.
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     0,4,0,0
-PRODUCTVERSION  0,4,0,0
+FILEVERSION     0,3,1,0
+PRODUCTVERSION  0,3,1,0
 FILEOS          VOS_NT_WINDOWS32
 FILETYPE        VFT_APP
 BEGIN
@@ -16,12 +16,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName",      "Sakrou"
       VALUE "FileDescription",  "Sakvolt - device battery in the taskbar"
-      VALUE "FileVersion",      "0.4.0"
+      VALUE "FileVersion",      "0.3.1"
       VALUE "InternalName",     "Sakvolt"
       VALUE "LegalCopyright",   "Copyright (c) 2026 Sakrou, MIT License"
       VALUE "OriginalFilename", "Sakvolt.exe"
       VALUE "ProductName",      "Sakvolt"
-      VALUE "ProductVersion",   "0.4.0"
+      VALUE "ProductVersion",   "0.3.1"
     END
   END
   BLOCK "VarFileInfo"

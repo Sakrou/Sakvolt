@@ -11,8 +11,9 @@
 //  - Redraws only when a displayed value changes.
 //
 // Supported devices (see kHidTable for the HID ones):
-//  - Wireless headsets: Logitech (HID++ voltage), SteelSeries Arctis / Nova, HyperX Cloud,
-//    Corsair VOID / HS. Protocol facts from HeadsetControl (Sapd/HeadsetControl).
+//  - Wireless headsets: Logitech (HID++ voltage), SteelSeries Arctis / Nova / GameBuds, HyperX
+//    Cloud II / Alpha / Flight, Corsair VOID / HS. Protocol facts from HeadsetControl
+//    (Sapd/HeadsetControl), HyperHeadset and Linux-Arctis-Manager.
 //  - Logitech mice and keyboards on Lightspeed / Unifying / Bolt receivers (HID++ 2.0 battery
 //    features 0x1000 / 0x1001 / 0x1004).
 //  - Razer wireless mice (90-byte feature report, command 0x07 0x80, facts from openrazer).
@@ -402,9 +403,12 @@ enum Proto {
     P_SS_NOVA,     // SteelSeries Nova "0xB0" status, arg = NV_xxx
     P_SS_NOVAPRO,  // SteelSeries Arctis Nova Pro Wireless base station
     P_SS_OMNI,     // SteelSeries Arctis Nova Pro Omni hub
+    P_SS_BUDS,     // SteelSeries Arctis GameBuds dongle
     P_HX_CLOUD2,   // HyperX Cloud II Wireless (HP)
     P_HX_ALPHA,    // HyperX Cloud Alpha Wireless
     P_HX_ALPHA2,   // HyperX Cloud Alpha 2 Wireless
+    P_HX_KING,     // HyperX Cloud II Wireless (Kingston)
+    P_HX_FLIGHT,   // HyperX Cloud Flight
     P_CORSAIR,     // Corsair VOID / HS (legacy wireless protocol)
     P_HPP,         // Logitech HID++ 2.0 receiver or device (mice, keyboards)
     P_RAZER,       // Razer mouse (feature report), model in kRazer
@@ -468,6 +472,12 @@ static Reading ReadSteelSeries(const wchar_t* path, int proto, int arg) {
             r = DecodeNovaOmni(b, n);
             break;
         }
+        case P_SS_BUDS: {
+            BYTE req[2] = { 0x00, 0xB0 };
+            n = HidAsk(d, req, 2, b, Want{ 7, { 0, -1, -1, -1 }, { 0xB0 } });
+            r = DecodeGameBuds(b, n);
+            break;
+        }
     }
     HidClose(d);
     return r;
@@ -512,6 +522,25 @@ static Reading ReadHyperX(const wchar_t* path, int proto) {
             n = HidAsk(d, req, sizeof(req), b, Want{ 4, { 0, 1, -1, -1 }, { 0x51, 0x02 } });
             r = DecodeHxAlpha2(b, n);
         }
+    } else if (proto == P_HX_KING) {
+        // Both reference projects fetch input report 0x06 before each write (may fail: ignored).
+        BYTE req[62] = { 0x06, 0x00, 0x02, 0x00, 0x9A, 0x00, 0x00, 0x68, 0x4A, 0x8E, 0x0A, 0x00, 0x00, 0x00, 0xBB, 0x02 };
+        auto is = [](BYTE cmd) { return Want{ 8, { 0, 2, 3, -1 }, { 0x0B, 0xBB, cmd } }; };
+        BYTE in[128] = { 0x06 };
+        HidD_GetInputReport(d.h, in, d.inLen && d.inLen <= sizeof(in) ? d.inLen : 64);
+        n = HidAsk(d, req, sizeof(req), b, is(0x02));
+        if (n > 0) {
+            in[0] = 0x06;
+            HidD_GetInputReport(d.h, in, d.inLen && d.inLen <= sizeof(in) ? d.inLen : 64);
+            req[15] = 0x03;
+            m = HidAsk(d, req, sizeof(req), c, is(0x03));
+        } else m = -1;
+        r = DecodeHxKing(b, n, c, m);
+    } else if (proto == P_HX_FLIGHT) {
+        // The headset also pushes power (0x64) and mute (0x65) reports: only 21 FF 05 is taken.
+        BYTE req[20] = { 0x21, 0xFF, 0x05 };
+        n = HidAsk(d, req, sizeof(req), b, Want{ 5, { 0, 1, 2, -1 }, { 0x21, 0xFF, 0x05 } });
+        r = DecodeHxFlight(b, n);
     }
     HidClose(d);
     return r;
@@ -959,7 +988,11 @@ static const WORD kPidNova5[]   = { 0x2232, 0 };
 static const WORD kPidNova3P[]  = { 0x2269, 0x226D, 0 };
 static const WORD kPidNovaPro[] = { 0x12E0, 0x12E5, 0 };
 static const WORD kPidNovaOmni[] = { 0x2290, 0 };
-static const WORD kPidCloud2[]  = { 0x0696, 0x018B, 0 };
+static const WORD kPidGameBuds[] = { 0x230A, 0x2317, 0 };          // GameBuds, GameBuds X
+static const WORD kPidCloud2[]  = { 0x0696, 0x018B, 0x0D93, 0 };  // 0D93: DTS (HyperHeadset)
+static const WORD kPidCloud2K[] = { 0x1718, 0 };                  // Kingston VID 0951
+static const WORD kPidFlightK[] = { 0x16C4, 0x1723, 0 };          // Kingston VID 0951
+static const WORD kPidFlightH[] = { 0x0E90, 0x1749, 0 };          // HP VID 03F0 (HyperHeadset)
 static const WORD kPidAlpha[]   = { 0x098D, 0 };
 static const WORD kPidAlpha2[]  = { 0x08BE, 0 };
 static const WORD kPidCorsair[] = { 0x1B1C, 0x1B27, 0x0A14, 0x0A16, 0x0A17, 0x0A1D, 0x0A1A, 0x1B2A, 0x1B23,
@@ -997,10 +1030,15 @@ static const HidModel kHidTable[] = {
     { 0x1038, kPidNova3P,  0xFFC0, 0x0001, -1, 0, 0, P_SS_NOVA, NV_5, K_HEADSET, L"SteelSeries Arctis Nova 3 Wireless" },
     { 0x1038, kPidNovaPro, PAGE_VENDOR, 0,  4, 2, 0, P_SS_NOVAPRO, 0, K_HEADSET, L"SteelSeries Arctis Nova Pro Wireless" },
     { 0x1038, kPidNovaOmni, 0xFFC0, 0x0001, -1, 0, 0, P_SS_OMNI, 0, K_HEADSET, L"SteelSeries Arctis Nova Pro Omni" },
+    { 0x1038, kPidGameBuds, 0xFFC0, 0x0001, -1, 0, 0, P_SS_BUDS, 0, K_HEADSET, L"SteelSeries Arctis GameBuds" },
     // HyperX.
     { 0x03F0, kPidCloud2,  0xFF90, 0x0303, -1, 0, 0, P_HX_CLOUD2, 0, K_HEADSET, L"HyperX Cloud II Wireless" },
     { 0x03F0, kPidAlpha,   PAGE_VENDOR, 0, -1, 31, 0, P_HX_ALPHA, 0, K_HEADSET, L"HyperX Cloud Alpha Wireless" },
     { 0x03F0, kPidAlpha2,  0xFF13, 0xFF00, -1, 0, 0, P_HX_ALPHA2, 0, K_HEADSET, L"HyperX Cloud Alpha 2 Wireless" },
+    { 0x0951, kPidCloud2K, PAGE_VENDOR, 0, -1, 62, 0, P_HX_KING, 0, K_HEADSET, L"HyperX Cloud II Wireless" },
+    // Cloud Flight status collection FF53:0303 (cloud-flight-tray, hyperx-battery, on Windows).
+    { 0x0951, kPidFlightK, 0xFF53, 0x0303, -1, 0, 0, P_HX_FLIGHT, 0, K_HEADSET, L"HyperX Cloud Flight" },
+    { 0x03F0, kPidFlightH, 0xFF53, 0x0303, -1, 0, 0, P_HX_FLIGHT, 0, K_HEADSET, L"HyperX Cloud Flight" },
     // Corsair VOID / HS.
     { 0x1B1C, kPidCorsair, 0xFFC5, 0x0001, -1, 0, 0, P_CORSAIR, 0, K_HEADSET, L"Corsair" },
     // Razer mice: the model list is kRazer.
@@ -1322,7 +1360,8 @@ static Reading ReadHid(const Dev& d) {
         case P_CORSAIR: return ReadCorsair(d.path);
         case P_RAZER:   return ReadRazer(d.path, d.pid);
         case P_PS:      return ReadPlayStation(d.path, m.arg != 0, d.pid);
-        case P_HX_CLOUD2: case P_HX_ALPHA: case P_HX_ALPHA2: return ReadHyperX(d.path, m.proto);
+        case P_HX_CLOUD2: case P_HX_ALPHA: case P_HX_ALPHA2: case P_HX_KING: case P_HX_FLIGHT:
+            return ReadHyperX(d.path, m.proto);
         default:        return ReadSteelSeries(d.path, m.proto, m.arg);
     }
 }

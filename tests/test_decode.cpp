@@ -103,6 +103,14 @@ static void TestSteelSeries() {
     Check("nova5 64 charging", DecodeNova(Frame{ 0xB0, 0x03, 0x00, 64, 0x01 }.b, 128, NV_5), true, 64, true);
     Check("nova5 off", DecodeNova(Frame{ 0xB0, 0x02, 0x00, 64, 0x00 }.b, 128, NV_5), false, 0, false);
     Check("nova other report", DecodeNova(Frame{ 0xB7, 0x03, 0x00, 64, 0x00 }.b, 128, NV_5), false, 0, false);
+    // GameBuds: [B0 btL btR left right left% right%], 3 = out of the case (HeadsetControl,
+    // Linux-Arctis-Manager; layout).
+    Check("gamebuds both out, lower", DecodeGameBuds(Frame{ 0xB0, 0x01, 0x01, 0x03, 0x03, 80, 62 }.b, 64), true, 62, false);
+    Check("gamebuds left only", DecodeGameBuds(Frame{ 0xB0, 0x01, 0x01, 0x03, 0x02, 80, 0 }.b, 64), true, 80, false);
+    Check("gamebuds right only", DecodeGameBuds(Frame{ 0xB0, 0x01, 0x01, 0x02, 0x03, 0, 45 }.b, 64), true, 45, false);
+    Check("gamebuds both docked", DecodeGameBuds(Frame{ 0xB0, 0x01, 0x01, 0x02, 0x02, 0, 0 }.b, 64), false, 0, false);
+    Check("gamebuds other report", DecodeGameBuds(Frame{ 0xB7, 0x01, 0x01, 0x03, 0x03, 80, 62 }.b, 64), false, 0, false);
+    Check("gamebuds bad level", DecodeGameBuds(Frame{ 0xB0, 0x01, 0x01, 0x03, 0x02, 200, 0 }.b, 64), false, 0, false);
     // Nova Pro Wireless: [6] = 0..8, [15] = 1 off, 2 charging (HeadsetControl).
     Check("nova pro 6/8 charging", DecodeNovaPro(Frame{ 0x06, 0xB0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0x02 }.b, 128), true, 75, true);
     Check("nova pro off", DecodeNovaPro(Frame{ 0x06, 0xB0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0x01 }.b, 128), false, 0, false);
@@ -133,6 +141,27 @@ static void TestHyperX() {
     CheckTrue("alpha2 off", !HxAlpha2Online(Frame{ 0x53, 0x01, 0x00 }.b, 64));
     Check("alpha2 93", DecodeHxAlpha2(Frame{ 0x51, 0x02, 0x5d, 0x00, 0x19, 0x00, 0x61, 0x10, 0x01, 0x01, 0x0a }.b, 64), true, 93, false);
     Check("alpha2 91 charging", DecodeHxAlpha2(Frame{ 0x51, 0x02, 0x5b, 0x01, 0x1c, 0x00, 0xea, 0x10, 0x01, 0x01, 0x0a }.b, 64), true, 91, true);
+    // Cloud II Wireless (Kingston): [0B 00 BB 02 .. [7] = %], [0B 00 BB 03 [4] = charging]
+    // (HeadsetControl, HyperHeadset; layout).
+    Frame klvl{ 0x0B, 0x00, 0xBB, 0x02, 0x00, 0x00, 0x00, 67 }, kchg{ 0x0B, 0x00, 0xBB, 0x03, 0x01 };
+    Check("cloud2 kingston 67 charging", DecodeHxKing(klvl.b, 64, kchg.b, 64), true, 67, true);
+    Check("cloud2 kingston no charge answer", DecodeHxKing(klvl.b, 64, kchg.b, -1), true, 67, false);
+    Check("cloud2 kingston not charging", DecodeHxKing(klvl.b, 64, Frame{ 0x0B, 0x00, 0xBB, 0x03, 0x00 }.b, 64), true, 67, false);
+    Check("cloud2 kingston other cmd", DecodeHxKing(kchg.b, 64, klvl.b, 64), false, 0, false);
+    Check("cloud2 kingston report 0A", DecodeHxKing(Frame{ 0x0A, 0x00, 0x02 }.b, 64, kchg.b, 64), false, 0, false);
+    Check("cloud2 kingston above 100", DecodeHxKing(Frame{ 0x0B, 0x00, 0xBB, 0x02, 0, 0, 0, 200 }.b, 64, kchg.b, 64), false, 0, false);
+    // Cloud Flight: [21 FF 05 hi lo] (HeadsetControl, HyperHeadset, cloud-flight-tray; layout).
+    Check("flight 3784 = 50", DecodeHxFlight(Frame{ 0x21, 0xFF, 0x05, 0x0E, 0xC8 }.b, 20), true, 50, false);
+    Check("flight 4096 = 100", DecodeHxFlight(Frame{ 0x21, 0xFF, 0x05, 0x10, 0x00 }.b, 20), true, 100, false);
+    Check("flight 4093 = 99", DecodeHxFlight(Frame{ 0x21, 0xFF, 0x05, 0x0F, 0xFD }.b, 20), true, 99, false);
+    Check("flight 3200 = 0", DecodeHxFlight(Frame{ 0x21, 0xFF, 0x05, 0x0C, 0x80 }.b, 20), true, 0, false);
+    Check("flight 3100 = 0", DecodeHxFlight(Frame{ 0x21, 0xFF, 0x05, 0x0C, 0x1C }.b, 20), true, 0, false);
+    Check("flight charging", DecodeHxFlight(Frame{ 0x21, 0xFF, 0x05, 0x10, 0x14 }.b, 20), true, -1, true);
+    Check("flight 0x100C charging", DecodeHxFlight(Frame{ 0x21, 0xFF, 0x05, 0x10, 0x0C }.b, 20), true, -1, true);
+    Check("flight 0x100B = 100", DecodeHxFlight(Frame{ 0x21, 0xFF, 0x05, 0x10, 0x0B }.b, 20), true, 100, false);
+    Check("flight off", DecodeHxFlight(Frame{ 0x21, 0xFF, 0x05, 0x00, 0x00 }.b, 20), false, 0, false);
+    Check("flight power event", DecodeHxFlight(Frame{ 0x64, 0x01 }.b, 2), false, 0, false);
+    Check("flight short", DecodeHxFlight(Frame{ 0x21, 0xFF, 0x05, 0x0E }.b, 4), false, 0, false);
 }
 
 static void TestCorsair() {
