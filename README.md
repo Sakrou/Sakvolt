@@ -20,7 +20,7 @@ On first launch, Windows may show "Windows protected your PC" (the program is no
 
 ## Ultra light
 
-- A single 78 KB file, no installation.
+- A single 77 KB file, no installation.
 - About 2 MB of memory and 0 % CPU: it reads the batteries once a minute, then sleeps.
 - Does not use the graphics card.
 
@@ -61,6 +61,22 @@ Open the Registry Editor, go to `HKEY_CURRENT_USER\Software\Sakvolt`, create a D
 ## Uninstall
 
 Menu > **Uninstall**, one click: Sakvolt no longer starts with Windows, its settings are erased and the file deletes itself.
+
+## Code signing policy
+
+Every release is built from this repository's source by GitHub Actions (`.github/workflows/build.yml`), never by hand.
+Free code signing through the SignPath Foundation open-source programme has been requested: until it is approved, releases are not signed, which is why Windows shows the "Windows protected your PC" warning.
+
+- Committers, reviewers and approvers: [Sakrou](https://github.com/Sakrou) (sole maintainer).
+- Every signing request is approved manually by the maintainer.
+
+## Privacy
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. It only talks to your own devices over USB / Bluetooth, and stores its settings in `HKEY_CURRENT_USER\Software\Sakvolt`.
+
+## License
+
+[MIT](LICENSE).
 
 ## Thanks
 
