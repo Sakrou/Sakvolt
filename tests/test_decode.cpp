@@ -5,6 +5,7 @@
 //  - HeadsetControl tests/test_protocols.cpp and tests/test_hyperx_cloud_alpha_2_wireless.cpp
 //  - Solaar tests/logitech_receiver/test_hidpp20_simple.py
 //  - Linux hid-steelseries-arctis.c, hid-playstation.c (report layouts), openrazer (report layout)
+//  - rivalcfg, G-Helper, the ATK web driver (mice)
 //  - Logitech G Hub pro_x_wireless_headset_battery.xml (G PRO X curves)
 // Frames built by hand from a documented layout are marked "layout".
 
@@ -36,31 +37,126 @@ struct Frame {
     Frame(std::initializer_list<int> l) { memset(b, 0, sizeof(b)); int i = 0; for (int v : l) b[i++] = (BYTE)v; }
 };
 
+static void CheckVolt(const char* name, const Frame& f, const LogiHs& m, int mv, bool charging) {
+    bool chg = false;
+    int v = LogiHsVolt(f.b, 64, m, &chg);
+    ++g_run;
+    if (v != mv || (mv >= 0 && chg != charging)) { ++g_fail; printf("FAIL %s: got %d mV chg=%d\n", name, v, chg); }
+}
+static void CheckBetween(const char* name, int v, int lo, int hi) {
+    ++g_run;
+    if (v < lo || v > hi) { ++g_fail; printf("FAIL %s: got %d, want %d..%d\n", name, v, lo, hi); }
+}
+
+// A headset read once a minute.
+struct Sim {
+    LogiTrack t;
+    const LogiHs& m;
+    DWORD now;
+    int lo, hi;  // extremes shown since Mark()
+    Sim(const LogiHs& model) : m(model), now(1000) { memset(&t, 0, sizeof(t)); Mark(); }
+    void Mark() { lo = 1000; hi = -1; }
+    int Read(int mv, bool chg) {
+        int p = LogiStep(t, m, mv, chg, now);
+        now += 60000;
+        if (p < lo) lo = p;
+        if (p > hi) hi = p;
+        return p;
+    }
+    int Hold(int minutes, int mv, bool chg) { int p = 0; while (minutes--) p = Read(mv, chg); return p; }
+    // Voltage moving in a straight line.
+    int Ramp(int minutes, int from, int to, bool chg) {
+        int p = 0;
+        for (int i = 1; i <= minutes; ++i) p = Read(from + (to - from) * i / minutes, chg);
+        return p;
+    }
+};
+
 static void TestLogitechHeadsets() {
     const LogiHs& g633 = kLogiHs[LH_G633];
     const LogiHs& pro = kLogiHs[LH_PRO];
     // HeadsetControl testHIDPPBatteryResponseParsing: 0x0F50 = 3920 mV, state 0x01; 0x1068 =
     // 4200 mV, state 0x03 (sent to device 0xFF with the G633 feature 0x08 0x0A here).
-    Check("logi g633 3920 mV", DecodeLogiHs(Frame{ 0x11, 0xFF, 0x08, 0x0A, 0x0F, 0x50, 0x01 }.b, 64, g633, -1), true, 74, false);
-    Check("logi g633 4200 mV charging", DecodeLogiHs(Frame{ 0x11, 0xFF, 0x08, 0x0A, 0x10, 0x68, 0x03 }.b, 64, g633, -1), true, 100, true);
+    CheckVolt("logi g633 3920 mV", Frame{ 0x11, 0xFF, 0x08, 0x0A, 0x0F, 0x50, 0x01 }, g633, 3920, false);
+    CheckVolt("logi g633 4200 mV charging", Frame{ 0x11, 0xFF, 0x08, 0x0A, 0x10, 0x68, 0x03 }, g633, 4200, true);
     // HeadsetControl testHIDPPOfflineDetection: [2] == 0xFF.
-    Check("logi off", DecodeLogiHs(Frame{ 0x11, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00 }.b, 64, g633, -1), false, 0, false);
+    CheckVolt("logi off", Frame{ 0x11, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00 }, g633, -1, false);
     // Below the lowest calibrated voltage: invalid (HeadsetControl).
-    Check("logi g633 too low", DecodeLogiHs(Frame{ 0x11, 0xFF, 0x08, 0x0A, 0x0C, 0x1C, 0x01 }.b, 64, g633, -1), false, 0, false);
+    CheckVolt("logi g633 too low", Frame{ 0x11, 0xFF, 0x08, 0x0A, 0x0C, 0x1C, 0x01 }, g633, -1, false);
     // Answer to another feature: not ours.
-    Check("logi other answer", DecodeLogiHs(Frame{ 0x11, 0xFF, 0x06, 0x0D, 0x0F, 0x50, 0x01 }.b, 64, g633, -1), false, 0, false);
+    CheckVolt("logi other answer", Frame{ 0x11, 0xFF, 0x06, 0x0D, 0x0F, 0x50, 0x01 }, g633, -1, false);
     // 0x1F20 flags bit 0 clear: no valid measurement (Solaar decipher_adc_measurement).
-    Check("logi flags 0", DecodeLogiHs(Frame{ 0x11, 0xFF, 0x06, 0x0D, 0x0E, 0xAE, 0x00 }.b, 64, pro, -1), false, 0, false);
-    // G PRO X, G Hub curves. 3758 mV on battery = 50 %.
-    Check("logi pro 3758 mV", DecodeLogiHs(Frame{ 0x11, 0xFF, 0x06, 0x0D, 0x0E, 0xAE, 0x01 }.b, 64, pro, -1), true, 50, false);
-    // 4058 mV while charging = 43 % (G Hub charge curve). The discharge curve gave 96 %.
-    Check("logi pro 4058 mV charging", DecodeLogiHs(Frame{ 0x11, 0xFF, 0x06, 0x0D, 0x0F, 0xDA, 0x03 }.b, 64, pro, -1), true, 43, true);
-    Check("logi pro 4058 mV on battery", DecodeLogiHs(Frame{ 0x11, 0xFF, 0x06, 0x0D, 0x0F, 0xDA, 0x01 }.b, 64, pro, -1), true, 96, false);
-    // While charging the level never goes down.
-    Check("logi pro floor", DecodeLogiHs(Frame{ 0x11, 0xFF, 0x06, 0x0D, 0x0F, 0xA1, 0x03 }.b, 64, pro, 60), true, 60, true);
-    // Topping phase: once at the top of the charge curve, the falling voltage means fuller.
-    Check("logi pro topping 4224 mV", DecodeLogiHs(Frame{ 0x11, 0xFF, 0x06, 0x0D, 0x10, 0x80, 0x03 }.b, 64, pro, 86), true, 96, true);
-    Check("logi pro topping 4208 mV", DecodeLogiHs(Frame{ 0x11, 0xFF, 0x06, 0x0D, 0x10, 0x70, 0x03 }.b, 64, pro, 96), true, 100, true);
+    CheckVolt("logi flags 0", Frame{ 0x11, 0xFF, 0x06, 0x0D, 0x0E, 0xAE, 0x00 }, pro, -1, false);
+
+    // First reading = the curve. 3758 mV = 50 %, 4058 mV while charging = 43 % (G Hub curves).
+    CheckTrue("logi g633 first 3920 mV", Sim(g633).Read(3920, false) == 74);
+    CheckTrue("logi pro first 3758 mV", Sim(pro).Read(3758, false) == 50);
+    CheckTrue("logi pro first 4058 mV charging", Sim(pro).Read(4058, true) == 43);
+    CheckTrue("logi pro first 4058 mV on battery", Sim(pro).Read(4058, false) == 96);
+
+    // Cable plugged at 50 %: the voltage climbs from 3758 to 4050 mV in 10 minutes. The charge
+    // curve alone starts at 2 %: the level must stay at 50, then rise slowly.
+    Sim a(pro);
+    a.Hold(20, 3758, false);
+    a.Mark();
+    CheckBetween("logi pro plugged at 50", a.Ramp(10, 3760, 4050, true), 50, 51);
+    CheckTrue("logi pro plugged: never down", a.lo == 50);
+    CheckBetween("logi pro 25 min of charge", a.Ramp(25, 4050, 4117, true), 55, 62);
+    // Unplugged at 60 %: the voltage falls back to 3789 mV in 15 minutes. The curve alone shot
+    // up to 90 %.
+    a.Mark();
+    a.Ramp(15, 4060, 3789, false);
+    int p = a.Hold(40, 3789, false);
+    CheckTrue("logi pro unplugged: no jump up", a.hi <= 62);
+    CheckBetween("logi pro unplugged: settled", p, 57, 62);
+
+    // Sound on and off: +-12 mV around 3758 mV. The curve alone swings between 42 and 55 %.
+    Sim b(pro);
+    b.Hold(12, 3758, false);
+    b.Mark();
+    for (int i = 0; i < 60; ++i) b.Read(i & 1 ? 3770 : 3746, false);
+    CheckTrue("logi pro noise", b.lo >= 45 && b.hi <= 52);
+    // Real discharge, 60 to 20 % in 8 hours: followed closely.
+    Sim c(pro);
+    c.Hold(12, 3789, false);
+    CheckBetween("logi pro discharge", c.Ramp(480, 3789, 3707, false), 28, 33);
+
+    // Full charge: constant current up to 4273 mV (86 %), then the voltage falls to 4208 mV.
+    Sim d(pro);
+    d.Hold(12, 3736, false);
+    d.Ramp(5, 3800, 4049, true);
+    CheckBetween("logi pro end of constant current", d.Ramp(60, 4049, 4273, true), 80, 88);
+    CheckBetween("logi pro topping, half way", d.Ramp(30, 4273, 4241, true), 90, 95);
+    d.Mark();
+    CheckBetween("logi pro topping, end", d.Ramp(30, 4241, 4208, true), 98, 100);
+    CheckTrue("logi pro full on its cable", d.Hold(10, 4180, false) == 100);
+    CheckTrue("logi pro topping: never down", d.lo >= 90);
+    // Plugged at 90 %: the climbing voltage crosses the topping range, not a sign of "full".
+    Sim e(pro);
+    e.Hold(12, 3993, false);
+    CheckBetween("logi pro plugged at 90", e.Ramp(8, 4100, 4270, true), 90, 91);
+    // Sakvolt started in the middle of the topping phase (used to stay stuck at 82 %).
+    Sim f(pro);
+    f.Ramp(25, 4248, 4218, true);
+    CheckBetween("logi pro started while topping", f.t.pct, 95, 100);
+    // Headset off for more than 5 minutes: nothing assumed, new level at once.
+    Sim g(pro);
+    g.Hold(20, 3758, false);
+    g.now += 3600000;
+    CheckTrue("logi pro back after an hour", g.Read(3993, false) == 90);
+    // Level wrongly low: 15 minutes of higher voltage bring it back up, slowly.
+    Sim h(pro);
+    h.Hold(12, 3707, false);
+    h.Hold(14, 3789, false);
+    CheckTrue("logi pro no quick rise", h.t.pct <= 32);
+    CheckBetween("logi pro slow correction", h.Hold(60, 3789, false), 54, 60);
+    // Extra reads (a device plugged in wakes the worker) must not speed the level up.
+    Sim k(pro);
+    k.Hold(12, 3789, false);
+    int before = k.t.pct;
+    for (int i = 0; i < 50; ++i) LogiStep(k.t, pro, 3600, false, k.now - 60000 + 1000 + i * 100);
+    CheckBetween("logi pro burst of reads", k.t.pct, before - 2, before);
+
     // Monotonic tables: higher voltage never gives a lower % (HeadsetControl testHIDPPVoltageToPercent).
     for (int t = 0; t < 4; ++t) {
         const Curve& c = kLogiHs[t].curve;
@@ -229,7 +325,56 @@ static void TestHidpp() {
     Check("hpp 1000 invalid battery", DecodeHpp1000(Frame{ 0x30, 0x00, 0x05 }.b), false, 0, false);
 }
 
+static Frame Compx(std::initializer_list<int> l) { Frame f(l); f.b[16] = CompxSum(f.b); return f; }
+
+static void TestMice() {
+    // Compx platform. 45 % at 3687 mV: real frame of an ATK mouse, same % as the ATK web driver.
+    Check("compx atk", DecodeCompx(Compx({ 0x08, 0x04, 0, 0, 0, 0x02, 45, 0, 0x0E, 0x67 }).b, 17, false), true, 45, false);
+    Check("compx charging", DecodeCompx(Compx({ 0x08, 0x04, 0, 0, 0, 0x02, 80, 1, 0x0F, 0xA0 }).b, 17, false), true, 80, true);
+    Check("compx full", DecodeCompx(Compx({ 0x08, 0x04, 0, 0, 0, 0x02, 100, 2, 0x10, 0x68 }).b, 17, false), true, 100, false);
+    Check("compx bad sum", DecodeCompx(Frame{ 0x08, 0x04, 0, 0, 0, 0x02, 45, 0, 0x0E, 0x67 }.b, 17, false), false, 0, false);
+    Check("compx short", DecodeCompx(Compx({ 0x08, 0x04, 0, 0, 0, 0x02, 45 }).b, 16, false), false, 0, false);
+    Check("compx above 100", DecodeCompx(Compx({ 0x08, 0x04, 0, 0, 0, 0x02, 101 }).b, 17, false), false, 0, false);
+    // Scyrox: its own voltage curve, 35 mV less on USB. layout.
+    Check("scyrox 3880 mV", DecodeCompx(Compx({ 0x08, 0x04, 0, 0, 0, 0x02, 60, 0, 0x0F, 0x28 }).b, 17, true), true, 50, false);
+    Check("scyrox usb", DecodeCompx(Compx({ 0x08, 0x04, 0, 0, 0, 0x02, 60, 1, 0x0F, 0x4B }).b, 17, true), true, 50, true);
+    Check("scyrox full", DecodeCompx(Compx({ 0x08, 0x04, 0, 0, 0, 0x02, 100, 1, 0x10, 0x68 }).b, 17, true), true, 100, false);
+    CheckTrue("compx request", CompxSum(Frame{ 0x08, 0x04 }.b) == 0x49);  // 08 04 .. 49, ATK web driver
+
+    // Glorious / WLMouse / Lamzu (layout, three projects agree).
+    CheckTrue("aurora ok", AuroraStatus(Frame{ 0, 0xA1, 0, 2, 2, 0, 0x83, 0, 77 }.b) == AU_OK);
+    CheckTrue("aurora asleep", AuroraStatus(Frame{ 0, 0xA4, 0, 2, 2, 0, 0x83 }.b) == AU_ASLEEP);
+    CheckTrue("aurora not ready", AuroraStatus(Frame{ 0, 0xA0, 0, 2, 2, 0, 0x83 }.b) == AU_WAIT);
+    CheckTrue("aurora our own request", AuroraStatus(Frame{ 0, 0, 0, 2, 2, 0, 0x83 }.b) == AU_WAIT);
+    CheckTrue("aurora other answer", AuroraStatus(Frame{ 0, 0xA1, 0, 2, 2, 0, 0x81, 0, 77 }.b) == AU_WAIT);
+
+    // SteelSeries mice (rivalcfg, Aerox_5): 1..21 -> 0..100 %, bit 7 = charging, 40 FF = off.
+    Check("ss mouse 65", DecodeSsMouse(Frame{ 0xD2, 14 }.b, 64), true, 65, false);
+    Check("ss mouse full charging", DecodeSsMouse(Frame{ 0xD2, 0x80 | 21 }.b, 64), true, 100, true);
+    Check("ss mouse off", DecodeSsMouse(Frame{ 0x40, 0xFF }.b, 64), false, 0, false);
+    Check("ss mouse no level", DecodeSsMouse(Frame{ 0xD2, 0 }.b, 64), false, 0, false);
+    Check("ss mouse out of range", DecodeSsMouse(Frame{ 0xD2, 22 }.b, 64), false, 0, false);
+    Check("ss rival", DecodeSsRival(Frame{ 72, 0, 0 }.b, 64), true, 72, false);
+    Check("ss rival charging", DecodeSsRival(Frame{ 72, 0, 1 }.b, 64), true, 72, true);
+    Check("ss rival nothing", DecodeSsRival(Frame{ 0, 0, 0 }.b, 64), false, 0, false);
+
+    // Asus ROG (G-Helper offsets: level at 5, charging at 10, counted with the report ID).
+    Check("rog 85", DecodeRog(Frame{ 0x12, 0x07, 0, 0, 85, 0, 0, 0, 0, 0 }.b, 64, ROG_PCT), true, 85, false);
+    Check("rog omni charging", DecodeRog(Frame{ 0x03, 0x12, 0x07, 0, 0, 40, 0, 0, 0, 0, 1 }.b, 64, ROG_PCT), true, 40, true);
+    Check("rog steps", DecodeRog(Frame{ 0x12, 0x07, 0, 0, 3 }.b, 64, ROG_STEP), true, 75, false);
+    Check("rog carry", DecodeRog(Frame{ 0x12, 0x07, 0, 0, 9, 0, 2 }.b, 64, ROG_CARRY), true, 50, false);
+    Check("rog asleep", DecodeRog(Frame{ 0x12, 0x07 }.b, 64, ROG_PCT), false, 0, false);
+    Check("rog error", DecodeRog(Frame{ 0xFF, 0xAA }.b, 64, ROG_PCT), false, 0, false);
+
+    // Logitech G PRO X 2 LIGHTSPEED (layout, HeadsetControl and PRO-X-2 Battery Monitor).
+    Check("prox2 63", DecodeProX2(Frame{ 0x51, 0x0B, 0, 3, 0x1A, 0, 0, 0, 0x04, 0, 63, 0, 0 }.b, 64), true, 63, false);
+    Check("prox2 charging", DecodeProX2(Frame{ 0x51, 0x0B, 0, 3, 0x1A, 0, 0, 0, 0x04, 0, 63, 0, 2 }.b, 64), true, 63, true);
+    Check("prox2 off", DecodeProX2(Frame{ 0x51, 0x05 }.b, 64), false, 0, false);
+    CheckTrue("prox2 ack is not the answer", !ProX2IsAnswer(Frame{ 0x51, 0x03 }.b, 64));
+}
+
 int main() {
+    TestMice();
     TestLogitechHeadsets();
     TestSteelSeries();
     TestHyperX();

@@ -69,22 +69,82 @@ static bool LogiHsIsAnswer(const BYTE* b, int n, const LogiHs& m) {
     return n >= 7 && b[0] == 0x11 && b[1] == 0xFF && ((b[2] == m.feat && b[3] == m.fn) || b[2] == 0xFF);
 }
 
-// chgFloor: last % shown while it was already charging (-1 otherwise). While charging the
-// level only goes up, and the topping curve takes over once the constant-current curve
-// has reached its top.
-static Reading DecodeLogiHs(const BYTE* b, int n, const LogiHs& m, int chgFloor) {
-    if (!LogiHsIsAnswer(b, n, m) || b[2] == 0xFF || !(b[6] & 0x01)) return NoReading();
+// One voltage sample in mV, or -1 (headset off, no valid measurement, below the table).
+static int LogiHsVolt(const BYTE* b, int n, const LogiHs& m, bool* chg) {
+    if (!LogiHsIsAnswer(b, n, m) || b[2] == 0xFF || !(b[6] & 0x01)) return -1;
     int v = (b[4] << 8) | b[5];
-    if (v < m.curve.mv[m.curve.n - 1]) return NoReading();
-    bool chg = (b[6] & 0x02) != 0;
+    if (v < m.curve.mv[m.curve.n - 1]) return -1;
+    *chg = (b[6] & 0x02) != 0;
+    return v;
+}
+
+// Voltage -> level, over time. The headset only gives a voltage, and the same battery shows a
+// different one while it charges, right after it is unplugged, or when the sound gets louder
+// (20 mV = 10 points in the middle of the curve). So: average the voltage, and let the shown
+// level move only the way and at the speed a real battery does.
+//  - Charging: never down, at most 1 point a minute.
+//  - On battery: never up (unless the voltage has said so for 15 minutes), at most 2 points
+//    a minute down. This absorbs the charge that lingers in the voltage after unplugging.
+//  - First minutes after switching on: nothing known yet, follow the voltage.
+struct LogiTrack {
+    WORD  pid;
+    bool  valid, chg;
+    bool  free;          // level still a guess: follow the voltage
+    int   mv16;          // averaged voltage, mV x 16
+    int   raw;           // last voltage sample, mV (diagnostics)
+    int   top;           // highest voltage of this charge
+    int   pct;
+    DWORD start, last;   // first / last sample since the headset was switched on
+    DWORD since;         // last time the cable was plugged or unplugged
+    DWORD step;          // last time pct was allowed to move
+    DWORD high;          // since when the voltage says more than pct
+    DWORD full;          // since when the voltage is that of a full battery on its cable
+};
+
+enum { LT_GAP = 5 * 60000, LT_SETTLE = 10 * 60000, LT_STEP = 50000, LT_RELAX = 20 * 60000, LT_HIGH = 15 * 60000, LT_FULL = 5 * 60000 };
+
+static int LogiStep(LogiTrack& t, const LogiHs& m, int mv, bool chg, DWORD now) {
+    bool fresh = !t.valid || now - t.last > LT_GAP;
+    if (fresh) { t.valid = t.free = true; t.start = t.step = now; }
+    if (fresh || chg != t.chg) {
+        t.chg = chg;
+        t.mv16 = mv * 16;
+        t.top = 0;
+        t.since = t.high = t.full = now;
+    } else {
+        t.mv16 += (mv * 16 - t.mv16) / (chg || now - t.since < LT_RELAX ? 4 : 8);
+    }
+    t.raw = mv;
+    t.last = now;
+    int v = (t.mv16 + 8) / 16;
+    if (v > t.top) t.top = v;
+
     int pct = Interp(m.curve.mv, m.curve.pct, m.curve.n, v);
     if (chg && m.charge.n) {
-        pct = Interp(m.charge.mv, m.charge.pct, m.charge.n, v);
-        if (chgFloor >= m.charge.pct[0] && m.topping.n)
-            pct = Interp(m.topping.mv, m.topping.pct, m.topping.n, v);
-        if (pct < chgFloor) pct = chgFloor;
+        // Constant voltage phase: only once the voltage has been seen falling from its top.
+        bool topping = m.topping.n && t.top >= m.topping.mv[m.topping.n - 1] && t.top - v >= 10;
+        const Curve& c = topping ? m.topping : m.charge;
+        pct = Interp(c.mv, c.pct, c.n, v);
     }
-    return Value(Clamp100(pct), chg);
+    pct = Clamp100(pct);
+    if (pct <= t.pct + 4 || now - t.since < LT_RELAX) t.high = now;  // cable just unplugged: not yet
+    if (chg || v < m.curve.mv[0] + 40) t.full = now;
+
+    if (fresh) { t.pct = pct; return pct; }
+    if (!chg && now - t.start > LT_SETTLE) t.free = false;
+    if (t.free) {
+        // Charging: the voltage is still climbing, never below what was shown.
+        if (pct > t.pct || !chg) t.pct = pct;
+        t.step = now;
+        return t.pct;
+    }
+    int n = (int)((now - t.step) / LT_STEP);  // whole minutes since the last move
+    if (!n) return t.pct;
+    t.step = now;
+    if (pct < t.pct && !chg) t.pct = t.pct - pct > 2 * n ? t.pct - 2 * n : pct;
+    else if (pct > t.pct && (chg || now - t.high > LT_HIGH)) t.pct = pct - t.pct > n ? t.pct + n : pct;
+    if (now - t.full > LT_FULL) t.pct = 100;  // charge finished, cable still plugged
+    return t.pct;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -158,6 +218,20 @@ static Reading DecodeGameBuds(const BYTE* b, int n) {
     return pct < 0 ? NoReading() : Value(pct, false);
 }
 
+// Aerox 3 / 5 / 9, Prime, Prime Mini Wireless dongles: D2 -> [D2 level], bit 7 = charging, then
+// 1..21 in steps of 5 % (rivalcfg, Aerox_5). An off mouse answers [40 FF].
+static Reading DecodeSsMouse(const BYTE* b, int n) {
+    int l = n >= 2 && b[0] == 0xD2 ? b[1] & 0x7F : 0;
+    if (l < 1 || l > 21) return NoReading();
+    return Value((l - 1) * 5, (b[1] & 0x80) != 0);
+}
+
+// Rival 3 Wireless, Rival 650: AA 01 -> [% ? charging] (rivalcfg, battery_checker).
+static Reading DecodeSsRival(const BYTE* b, int n) {
+    if (n < 3 || b[0] < 1 || b[0] > 100) return NoReading();
+    return Value(b[0], b[2] != 0);
+}
+
 // ---------------------------------------------------------------------------------------
 // HyperX
 // ---------------------------------------------------------------------------------------
@@ -223,7 +297,7 @@ static Reading DecodeCorsair(const BYTE* b, int n) {
 }
 
 // ---------------------------------------------------------------------------------------
-// Razer mice: 90-byte report [status, transaction, remaining(2), protocol, size, class, id,
+// Razer mice and keyboards: 90-byte report [status, transaction, remaining(2), protocol, size, class, id,
 // arguments[80], crc]. Battery 07 80: arguments[1] = 0..255. Charging 07 84: arguments[1] = 1.
 // ---------------------------------------------------------------------------------------
 enum { RZ_OK = 0, RZ_BUSY = 1, RZ_FAIL = 2, RZ_OTHER = 3 };
@@ -233,6 +307,79 @@ static int RazerAnswer(const BYTE* s, BYTE cmd, int* arg1) {
     return s[0] == 0x01 ? RZ_BUSY : RZ_FAIL;            // busy / failed, timeout (mouse off), not supported
 }
 static int RazerPct(int raw) { return raw * 100 / 255; }
+
+// ---------------------------------------------------------------------------------------
+// Mice built on the Compx platform (Scyrox, ATK, VGN, VXE, Pulsar, Lamzu...): 17-byte report
+// 0x08, the 17 bytes sum to 0x55. 04 -> [6] = firmware %, [7] = 0 on battery, 1 charging,
+// 2 full, [8..9] = mV (big-endian).
+// ---------------------------------------------------------------------------------------
+static BYTE CompxSum(const BYTE* b) {
+    int s = 0;
+    for (int i = 0; i < 16; ++i) s += b[i];
+    return (BYTE)(0x55 - s);
+}
+static bool CompxIs(const BYTE* b, int n) { return n >= 17 && b[0] == 0x08 && b[1] == 0x04 && b[16] == CompxSum(b); }
+
+// Scyrox: voltage -> % table from the official app (taken from ApidriuC/BateriaPerifericos and
+// zzy6-a/ScyroxTray).
+static int ScyroxCurve(int mv) {
+    static const int c[] = { 3050, 3420, 3480, 3540, 3600, 3660, 3720, 3760, 3800, 3840, 3880,
+                             3920, 3940, 3960, 3980, 4000, 4020, 4040, 4060, 4080, 4110 };
+    if (mv <= c[0]) return 0;
+    if (mv >= c[20]) return 100;
+    int i = 1;
+    while (mv > c[i]) ++i;
+    return (i - 1) * 5 + (mv - c[i - 1]) * 5 / (c[i] - c[i - 1]);
+}
+
+// The other brands use the firmware % (checked against the official ATK web driver).
+static Reading DecodeCompx(const BYTE* b, int n, bool scyrox) {
+    if (!CompxIs(b, n) || b[6] > 100) return NoReading();
+    int fw = b[6], mv = (b[8] << 8) | b[9];
+    bool usb = b[7] != 0;
+    if (!scyrox) return Value(fw, b[7] == 1 && fw < 100);
+    // On USB the charging current raises the voltage: subtract ~35 mV.
+    int pct = mv == 0 ? fw : usb ? (fw >= 100 ? 100 : ScyroxCurve(mv - 35)) : ScyroxCurve(mv);
+    return Value(pct, usb && pct < 100);
+}
+
+// ---------------------------------------------------------------------------------------
+// Glorious, WLMouse, Lamzu mice: 65-byte feature report. 00 00 00 02 02 00 83 -> [1] = status
+// (A1 done, A4 asleep, else not ready yet), [6] = 83 echoed, [7] = charging, [8] = %.
+// ---------------------------------------------------------------------------------------
+enum { AU_OK, AU_WAIT, AU_ASLEEP };
+static int AuroraStatus(const BYTE* b) {
+    if (b[1] == 0xA4) return AU_ASLEEP;
+    return b[1] == 0xA1 && b[6] == 0x83 && b[8] <= 100 ? AU_OK : AU_WAIT;
+}
+
+// ---------------------------------------------------------------------------------------
+// Asus ROG / TUF mice: 12 07 -> [12 07 .. level at 4 .. charging at 9] after the report ID.
+// FF AA = error; level 0 = the mouse has stopped answering. Older models count in steps of
+// 25 % (Strix Carry: at 6). G-Helper, peripheral-battery-tray, pugio-go.
+// ---------------------------------------------------------------------------------------
+enum { ROG_PCT, ROG_STEP, ROG_CARRY };
+static Reading DecodeRog(const BYTE* b, int n, int variant) {
+    if (n && b[0] == 0x03) { ++b; --n; }  // OMNI receiver: numbered reports
+    if (n < 10 || b[0] != 0x12 || b[1] != 0x07) return NoReading();
+    int l = variant == ROG_CARRY ? b[6] : b[4];
+    if (variant != ROG_PCT) l *= 25;
+    if (l < 1 || l > 100) return NoReading();
+    return Value(l, b[9] != 0);
+}
+
+// ---------------------------------------------------------------------------------------
+// Logitech G PRO X 2 LIGHTSPEED (0AF7): 51 08 .. 04 0A -> [51 0B .. 04 at 8, % at 10, state at
+// 12], state 2 = charging, 3 = full. [51 05 ..] = headset off. HeadsetControl,
+// PRO-X-2-LIGHTSPEED-Battery-Monitor.
+// ---------------------------------------------------------------------------------------
+static bool ProX2IsAnswer(const BYTE* b, int n) {
+    return n >= 13 && b[0] == 0x51 && (b[1] == 0x05 || (b[1] == 0x0B && b[8] == 0x04));
+}
+static Reading DecodeProX2(const BYTE* b, int n) {
+    if (!ProX2IsAnswer(b, n) || b[1] != 0x0B || b[10] > 100) return NoReading();
+    return Value(b[10], b[12] == 0x02);
+}
 
 // ---------------------------------------------------------------------------------------
 // PlayStation controllers: status byte of the input report (Linux hid-playstation.c).

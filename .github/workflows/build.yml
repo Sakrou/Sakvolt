@@ -28,6 +28,12 @@ jobs:
         run: sh tests/run.sh
       - name: Build
         run: sh build.sh
+      - name: Only DLLs that every Windows has
+        run: |
+          objdump -p Sakvolt.exe | grep 'DLL Name' | sort -u
+          if objdump -p Sakvolt.exe | grep -i 'DLL Name' | grep -v -i -E 'api-ms-win-crt-|(kernel32|user32|gdi32|setupapi|hid|cfgmgr32|advapi32|comctl32|uxtheme|msvcrt)\.dll'; then
+            echo 'This DLL is missing on a normal PC'; exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: Sakvolt

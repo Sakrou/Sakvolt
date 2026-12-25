@@ -16,8 +16,11 @@
 //    (Sapd/HeadsetControl), HyperHeadset and Linux-Arctis-Manager.
 //  - Logitech mice and keyboards on Lightspeed / Unifying / Bolt receivers (HID++ 2.0 battery
 //    features 0x1000 / 0x1001 / 0x1004).
-//  - Razer wireless mice (90-byte feature report, command 0x07 0x80, facts from openrazer).
-//  - Scyrox V6/V8 (VID 3554) and V6S/V8S (VID 395A) mice through the 8K dongle.
+//  - Razer wireless mice and keyboards (90-byte feature report, command 0x07 0x80, facts from
+//    openrazer).
+//  - Scyrox V6/V8 (VID 3554) and V6S/V8S (VID 395A) mice through the 8K dongle, and the other
+//    mice of the same platform (ATK, VGN, VXE, Pulsar, Lamzu).
+//  - SteelSeries (rivalcfg), Asus ROG (G-Helper), Glorious and WLMouse wireless mice.
 //  - PlayStation controllers (DualSense, DualSense Edge, DualShock 4) over USB and Bluetooth:
 //    battery read from the input report, nothing is ever sent to the controller.
 //  - Any Bluetooth LE device exposing the GATT "Battery Service" (0x180F): recent Xbox
@@ -47,6 +50,8 @@ extern "C" {
 #include <commctrl.h>
 #include <xinput.h>
 #include <uxtheme.h>
+#include <shellapi.h>
+#include "version.h"
 
 // UI language: French if Windows is in French, English otherwise.
 static bool g_fr;
@@ -63,19 +68,19 @@ static const wchar_t kAppName[]   = L"Sakvolt";
 static const wchar_t kRegKey[]    = L"Software\\Sakvolt";
 static const wchar_t kRunKey[]    = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
-enum { WM_APP_UPDATE = WM_APP + 1 };
+enum { WM_APP_UPDATE = WM_APP + 1, WM_APP_MENU, WM_APP_ICON, WM_APP_DIAG };
 enum { TIMER_POS = 1 };
 enum { POLL_MS = 60000, POLL_PENDING_MS = 15000, POS_CHECK_MS = 3000 };
 enum { MAX_DEV = 16 };
 
-enum Kind { K_HEADSET, K_MOUSE, K_KEYBOARD, K_GAMEPAD, K_OTHER };
+enum Kind { K_HEADSET, K_MOUSE, K_KEYBOARD, K_GAMEPAD, K_OTHER, K_NONE };  // K_NONE: nothing to show yet
 // Segoe Fluent Icons glyphs (same code points in Segoe MDL2 Assets).
-static const wchar_t kGlyph[] = { 0xE7F6, 0xE962, 0xE765, 0xE7FC, 0xE702 };
+static const wchar_t kGlyph[] = { 0xE7F6, 0xE962, 0xE765, 0xE7FC, 0xE702, 0xE996 };
 static const wchar_t kBolt = 0xE945;
 
 enum Src { S_HID, S_HPP, S_GATT, S_PNP, S_XINPUT };  // S_HID: kHidTable entry, S_HPP: Logitech HID++ 2.0
 
-enum { ID_REFRESH = 1, ID_AUTOSTART, ID_UNINSTALL, ID_QUIT, ID_DEV0 = 100 };
+enum { ID_REFRESH = 1, ID_AUTOSTART, ID_ICON, ID_DIAG, ID_UNINSTALL, ID_QUIT, ID_DEV0 = 100 };
 
 // ---------------------------------------------------------------------------------------
 // Shared state
@@ -106,10 +111,15 @@ static int   g_devCount;
 
 static HANDLE g_evWake, g_evQuit;
 static volatile LONG g_rescan = 1;
+static volatile LONG g_diag;     // "Copy diagnostics" asked for
+static volatile LONG g_ready;    // first read of every device done
 
 static HINSTANCE g_inst;
 static HWND  g_main, g_bar, g_tray, g_tip;
 static UINT  g_msgTaskbarCreated;
+static UINT  g_dpi;
+static bool  g_iconOn;      // icon in the notification area instead of the widget
+static bool  g_iconWanted;  // asked for in the menu
 
 // ---------------------------------------------------------------------------------------
 // Small helpers (no CRT)
@@ -290,62 +300,90 @@ static bool HidReadMatch(Hid& d, BYTE* buf, DWORD cap, DWORD timeoutMs, F match)
 #include "decode.h"
 
 // Logitech wireless headsets: HID++ long report to device 0xFF, one function -> voltage.
-// Commands and calibrations from HeadsetControl (Sapd/HeadsetControl, GPL-3.0).
-static Reading ReadLogitech(const wchar_t* path, const LogiHs& m, int chgFloor) {
+// Commands and calibrations from HeadsetControl (Sapd/HeadsetControl, GPL-3.0). A few samples
+// are averaged: a single one moves by several mV. LogiStep turns the voltage into a level.
+static LogiTrack g_logi[4];  // worker thread only
+
+static Reading ReadLogitech(const wchar_t* path, const LogiHs& m, WORD pid) {
     Reading r = NoReading();
+    LogiTrack* t = g_logi;
+    while (t < g_logi + 3 && t->pid && t->pid != pid) ++t;
+    if (t->pid != pid) { ZeroMemory(t, sizeof(*t)); t->pid = pid; }
     Hid d;
     if (!HidOpen(d, path)) return r;
     BYTE req[20] = { 0x11, 0xFF, m.feat, m.fn };
     BYTE rx[64];
-    if (HidWrite(d, req, sizeof(req)) &&
-        HidReadMatch(d, rx, sizeof(rx), 600, [&m](const BYTE* b, DWORD n) { return LogiHsIsAnswer(b, (int)n, m); }))
-        r = DecodeLogiHs(rx, sizeof(rx), m, chgFloor);
+    int sum = 0, n = 0;
+    bool chg = false;
+    for (int i = 0; i < 4; ++i) {
+        if (i) Sleep(30);
+        if (!HidWrite(d, req, sizeof(req)) ||
+            !HidReadMatch(d, rx, sizeof(rx), 600, [&m](const BYTE* b, DWORD k) { return LogiHsIsAnswer(b, (int)k, m); })) break;
+        bool c = false;
+        int v = LogiHsVolt(rx, sizeof(rx), m, &c);
+        if (v < 0) break;
+        if (n && c != chg) sum = n = 0;  // cable plugged or unplugged in between
+        chg = c;
+        sum += v;
+        ++n;
+    }
     HidClose(d);
+    if (n) {
+        r = Value(LogiStep(*t, m, sum / n, chg, GetTickCount()), chg);
+        r.approx = chg && !m.charge.n;  // no charge curve known for this model
+    }
     return r;
 }
 
-// Scyrox V6/V8 (1st gen, VID 3554): 17-byte report 0x08, the 17 bytes sum to 0x55.
-// Answer to 0x04: [6] = firmware %, [7] = on USB, [8..9] = voltage in mV (big-endian).
-// Voltage -> % table from the official app (taken from ApidriuC/BateriaPerifericos and
-// zzy6-a/ScyroxTray).
-static int ScyroxCurve(int mv) {
-    static const int c[] = { 3050, 3420, 3480, 3540, 3600, 3660, 3720, 3760, 3800, 3840, 3880,
-                             3920, 3940, 3960, 3980, 4000, 4020, 4040, 4060, 4080, 4110 };
-    if (mv <= c[0]) return 0;
-    if (mv >= c[20]) return 100;
-    int i = 1;
-    while (mv > c[i]) ++i;
-    return (i - 1) * 5 + (mv - c[i - 1]) * 5 / (c[i] - c[i - 1]);
-}
-
-static BYTE Scy1Sum(const BYTE* b) {
-    int s = 0;
-    for (int i = 0; i < 16; ++i) s += b[i];
-    return (BYTE)(0x55 - s);
-}
-
-static Reading ReadScyrox1(const wchar_t* path) {
+// Compx platform mice (Scyrox V6/V8, ATK, VGN, VXE, Pulsar, Lamzu...), see DecodeCompx.
+static Reading ReadCompx(const wchar_t* path, bool scyrox) {
     Reading r = NoReading();
     Hid d;
     if (!HidOpen(d, path)) return r;
     BYTE req[17] = { 0x08, 0x04 };
-    req[16] = Scy1Sum(req);
+    req[16] = CompxSum(req);
     BYTE rx[64];
     for (int attempt = 0; attempt < 2 && !r.ok; ++attempt) {
-        if (!HidWrite(d, req, sizeof(req))) break;
-        if (!HidReadMatch(d, rx, sizeof(rx), 600, [](const BYTE* b, DWORD n) {
-                return n >= 17 && b[0] == 0x08 && b[1] == 0x04 && b[16] == Scy1Sum(b);
-            })) continue;
-        int fw = rx[6];
-        if (fw > 100) continue;
-        bool usb = rx[7] != 0;
-        int mv = (rx[8] << 8) | rx[9];
-        // On USB the charging current raises the voltage: subtract ~35 mV.
-        r.pct = mv == 0 ? fw : usb ? (fw >= 100 ? 100 : ScyroxCurve(mv - 35)) : ScyroxCurve(mv);
-        r.charging = usb && r.pct < 100;
-        r.ok = true;
+        // Some dongles only listen to the control pipe: second try through it.
+        if (!(attempt ? HidD_SetOutputReport(d.h, req, sizeof(req)) != FALSE : HidWrite(d, req, sizeof(req)))) continue;
+        if (HidReadMatch(d, rx, sizeof(rx), 600, [](const BYTE* b, DWORD n) { return CompxIs(b, (int)n); }))
+            r = DecodeCompx(rx, sizeof(rx), scyrox);
     }
     // No answer: mouse asleep / off (the dongle itself is there).
+    HidClose(d);
+    return r;
+}
+
+// Glorious, WLMouse, Lamzu (feature report), see AuroraStatus.
+static Reading ReadAurora(const wchar_t* path) {
+    Reading r = NoReading();
+    Hid d;
+    if (!HidOpen(d, path)) return r;
+    BYTE b[65] = { 0x00, 0x00, 0x00, 0x02, 0x02, 0x00, 0x83 };
+    if (HidD_SetFeature(d.h, b, sizeof(b))) {
+        for (int i = 0; i < 8; ++i) {
+            Sleep(50);
+            ZeroMemory(b, sizeof(b));
+            if (!HidD_GetFeature(d.h, b, sizeof(b))) break;
+            int st = AuroraStatus(b);
+            if (st == AU_OK) r = Value(b[8], b[7] != 0);
+            if (st != AU_WAIT) break;
+        }
+    }
+    HidClose(d);
+    return r;
+}
+
+// Logitech G PRO X 2 LIGHTSPEED, see DecodeProX2.
+static Reading ReadProX2(const wchar_t* path) {
+    Reading r = NoReading();
+    Hid d;
+    if (!HidOpen(d, path)) return r;
+    BYTE req[64] = { 0x51, 0x08, 0x00, 0x03, 0x1A, 0x00, 0x03, 0x00, 0x04, 0x0A };
+    BYTE rx[64];
+    if (HidWrite(d, req, sizeof(req)) &&
+        HidReadMatch(d, rx, sizeof(rx), 1000, [](const BYTE* b, DWORD n) { return ProX2IsAnswer(b, (int)n); }))
+        r = DecodeProX2(rx, sizeof(rx));
     HidClose(d);
     return r;
 }
@@ -396,7 +434,12 @@ static int HidAsk(Hid& d, const BYTE* req, DWORD len, BYTE* out, const Want& m) 
 // Protocols of kHidTable.
 enum Proto {
     P_LOGI,        // Logitech headset, arg = kLogiHs index
-    P_SCY1, P_SCY2,
+    P_COMPX,       // Compx platform mice, arg 1 = Scyrox voltage curve, 0 = firmware %
+    P_SCY2,
+    P_AURORA,      // Glorious, WLMouse, Lamzu (65-byte feature report)
+    P_PROX2,       // Logitech G PRO X 2 LIGHTSPEED
+    P_ROG,         // Asus ROG / TUF mice, arg = ROG_xxx, + ROG_OMNI for report ID 3
+    P_SS_MOUSE,    // SteelSeries Aerox / Prime (arg 0), Rival 3 / 650 Wireless (arg 1)
     P_SS_LEGACY,   // SteelSeries Arctis 1 / 7X / 7P (arg 0) and Arctis 7 (arg 1)
     P_SS_A9,       // SteelSeries Arctis 9
     P_SS_PROWL,    // SteelSeries Arctis Pro Wireless
@@ -472,6 +515,17 @@ static Reading ReadSteelSeries(const wchar_t* path, int proto, int arg) {
             r = DecodeNovaOmni(b, n);
             break;
         }
+        case P_SS_MOUSE:
+            if (arg) {
+                BYTE req[3] = { 0x00, 0xAA, 0x01 };
+                n = HidAsk(d, req, 3, b, any);
+                r = DecodeSsRival(b, n);
+            } else {
+                BYTE req[2] = { 0x00, 0xD2 };
+                n = HidAsk(d, req, 2, b, Want{ 2, { 0, -1, -1, -1 }, { 0xD2 } });
+                r = DecodeSsMouse(b, n);
+            }
+            break;
         case P_SS_BUDS: {
             BYTE req[2] = { 0x00, 0xB0 };
             n = HidAsk(d, req, 2, b, Want{ 7, { 0, -1, -1, -1 }, { 0xB0 } });
@@ -558,7 +612,22 @@ static Reading ReadCorsair(const wchar_t* path) {
     return r;
 }
 
-// --- Razer mice: 90-byte feature report (report ID 0). Facts from openrazer. ---
+// --- Asus ROG / TUF mice. Facts from G-Helper and peripheral-battery-tray. ---
+enum { ROG_OMNI = 0x80 };
+static Reading ReadRog(const wchar_t* path, int arg) {
+    Reading r = NoReading();
+    Hid d;
+    if (!HidOpen(d, path)) return r;
+    bool omni = (arg & ROG_OMNI) != 0;
+    BYTE req[3] = { (BYTE)(omni ? 0x03 : 0x00), 0x12, 0x07 }, b[128];
+    int n = omni ? HidAsk(d, req, 3, b, Want{ 11, { 0, 1, 2, -1 }, { 0x03, 0x12, 0x07 } })
+                 : HidAsk(d, req, 3, b, Want{ 10, { 0, 1, -1, -1 }, { 0x12, 0x07 } });
+    r = DecodeRog(b, n, arg & 0x7F);
+    HidClose(d);
+    return r;
+}
+
+// --- Razer mice and keyboards: 90-byte feature report (report ID 0). Facts from openrazer. ---
 // [0] status, [1] transaction ID, [2..3] remaining packets, [4] protocol, [5] data size,
 // [6] command class, [7] command ID, [8..87] arguments, [88] XOR of [2..87].
 // 0x07 0x80: battery, arguments[1] = 0..255. 0x07 0x84: charging, arguments[1] = 1.
@@ -602,6 +671,14 @@ static const RazerModel kRazer[] = {
     { 0x0045, 0xFF, 0,   1, L"Razer Mamba" },
     { 0x007B, 0xFF, 0,  60, L"Razer Viper Ultimate" },
     { 0x0083, 0xFF, 0,  31, L"Razer Basilisk X HyperSpeed" },
+    // Keyboards (0x02xx).
+    { 0x025C, 0x9F, 2,   5, L"Razer BlackWidow V3 Pro" },
+    { 0x0271, 0x9F, 3,   5, L"Razer BlackWidow V3 Mini HyperSpeed" },
+    { 0x0290, 0x9F, 2,   5, L"Razer DeathStalker V2 Pro" },
+    { 0x0296, 0x9F, 2,   5, L"Razer DeathStalker V2 Pro TKL" },
+    { 0x02BA, 0x9F, 3,   5, L"Razer BlackWidow V4 Mini HyperSpeed" },
+    { 0x02D2, 0x9F, 2,   5, L"Razer BlackWidow V4 Low Profile TKL" },
+    { 0x02D5, 0x9F, 2,   5, L"Razer BlackWidow V4 TKL" },
 };
 
 // Mice on AA batteries: no charging state (openrazer answers 0 without asking).
@@ -950,7 +1027,8 @@ static bool KeySeen(const wchar_t* key) {
 
 // --- Table of HID devices: one line per model family, read in order (first match wins) ---
 enum { PAGE_VENDOR = 0, PAGE_ANY = 0xFFFF };  // PAGE_VENDOR: any vendor page (>= 0xFF00)
-enum { F_OUT_EXACT = 1, F_USB = 2, F_FEAT91 = 4 };
+enum { F_OUT_EXACT = 1, F_USB = 2, F_FEAT91 = 4, F_FEAT65 = 8, F_COL03 = 16, F_NAME = 32 };
+// F_COL03: 3rd collection of its interface. F_NAME: shown under the name the device gives itself.
 
 struct HidModel {
     WORD vid;
@@ -997,6 +1075,19 @@ static const WORD kPidAlpha[]   = { 0x098D, 0 };
 static const WORD kPidAlpha2[]  = { 0x08BE, 0 };
 static const WORD kPidCorsair[] = { 0x1B1C, 0x1B27, 0x0A14, 0x0A16, 0x0A17, 0x0A1D, 0x0A1A, 0x1B2A, 0x1B23,
                                     0x1B29, 0x0A55, 0x0A51, 0x0A52, 0x0A38, 0x0A4F, 0x0A2B, 0x0A75, 0x0A56, 0 };
+// Mice below: 2.4 GHz dongles only, the same mouse on its cable would show up twice.
+static const WORD kPidAerox[]   = { 0x1838, 0x1878, 0x1852, 0x185C, 0x1860, 0x1858, 0x1874, 0x1840, 0x1848, 0 };
+static const WORD kPidRival3W[] = { 0x1830, 0x1872, 0 };
+static const WORD kPidRival650[] = { 0x1726, 0 };
+static const WORD kPidRog0[]    = { 0x1A1A, 0x1A72, 0x1B0C, 0x197F, 0x1A94, 0x1A68, 0x1979, 0x19F4, 0x1A8D, 0x1AF5, 0x1C57, 0 };
+static const WORD kPidRog0s[]   = { 0x18E5, 0x1960, 0x1A59, 0x1908, 0x1949, 0 };
+static const WORD kPidRog1s[]   = { 0x18B4, 0 };                  // Strix Carry
+static const WORD kPidRog2[]    = { 0x1A24, 0 };                  // MD200
+static const WORD kPidRog2s[]   = { 0x18A0, 0 };                  // Gladius II Wireless
+static const WORD kPidRog3[]    = { 0x1CD3, 0 };                  // MD301
+static const WORD kPidRogOmni[] = { 0x1ACE, 0x1AD0, 0 };          // OMNI receiver
+static const WORD kPidGlorious[] = { 0x2022, 0x2027, 0x2034, 0 }; // Model O, Model O PRO, Model D 2 PRO
+static const WORD kPidProX2Ls[] = { 0x0AF7, 0 };
 static const WORD kPidDualSense[] = { 0x0CE6, 0 };
 static const WORD kPidDsEdge[]  = { 0x0DF2, 0 };
 static const WORD kPidDs4[]     = { 0x05C4, 0x09CC, 0x0BA0, 0 };
@@ -1011,12 +1102,35 @@ static const HidModel kHidTable[] = {
     { 0x046D, kPidG633,    0xFF43, 0x0202, -1, 0, 0, P_LOGI, LH_G633, K_HEADSET, L"Logitech G633 / G635" },
     { 0x046D, kPidG733,    0xFF43, 0x0202, -1, 0, 0, P_LOGI, LH_G633, K_HEADSET, L"Logitech G733" },
     { 0x046D, kPidG933,    0xFF43, 0x0202, -1, 0, 0, P_LOGI, LH_G633, K_HEADSET, L"Logitech G933 / G935" },
+    { 0x046D, kPidProX2Ls, 0xFFA0, 0x0001, -1, 64, 0, P_PROX2, 0, K_HEADSET, L"Logitech G PRO X 2 LIGHTSPEED" },
     // Logitech mice and keyboards: HID++ 2.0 through any other Logitech USB device.
     { 0x046D, nullptr,     0xFF00, 0x0002, -1, 0, F_USB, P_HPP, 0, K_MOUSE, L"Logitech" },
     // Scyrox mice (8K dongle).
-    { 0x3554, kPidScy1,    0xFF02, 0x0002, -1, 17, F_OUT_EXACT, P_SCY1, 0, K_MOUSE, L"Scyrox" },
+    { 0x3554, kPidScy1,    0xFF02, 0x0002, -1, 17, F_OUT_EXACT, P_COMPX, 1, K_MOUSE, L"Scyrox" },
     { 0x395A, kPidScy2,    0xFF00, 0,      -1, 64, F_OUT_EXACT, P_SCY2, 0, K_MOUSE, L"Scyrox" },
+    // Same platform, other brands (3554: VGN, VXE, Lamzu... 373B: ATK, VXE).
+    { 0x3554, nullptr,     0xFF02, 0x0002, -1, 17, F_OUT_EXACT | F_USB | F_NAME, P_COMPX, 0, K_MOUSE, nullptr },
+    { 0x373B, nullptr,     0xFF02, 0x0002, -1, 17, F_OUT_EXACT | F_USB | F_NAME, P_COMPX, 0, K_MOUSE, L"ATK" },
+    { 0x3710, nullptr,     0xFF02, 0x0002, -1, 17, F_OUT_EXACT | F_USB | F_NAME, P_COMPX, 0, K_MOUSE, L"Pulsar" },
+    { 0x373E, nullptr,     0xFF02, 0x0002, -1, 17, F_OUT_EXACT | F_USB | F_NAME, P_COMPX, 0, K_MOUSE, L"Lamzu" },
+    { 0x37B0, nullptr,     0xFF02, 0x0002, -1, 17, F_OUT_EXACT | F_USB | F_NAME, P_COMPX, 0, K_MOUSE, L"Lamzu" },
+    // 65-byte feature report on interface 2.
+    { 0x373E, nullptr,     0xFFFF, 0,       2, 0, F_USB | F_FEAT65 | F_NAME, P_AURORA, 0, K_MOUSE, L"Lamzu" },
+    { 0x37B0, nullptr,     0xFFFF, 0,       2, 0, F_USB | F_FEAT65 | F_NAME, P_AURORA, 0, K_MOUSE, L"Lamzu" },
+    { 0x36A7, nullptr,     0xFFFF, 0,      -1, 0, F_USB | F_FEAT65 | F_NAME, P_AURORA, 0, K_MOUSE, L"WLMouse" },
+    { 0x258A, kPidGlorious, 0xFFFF, 0,      2, 0, F_USB | F_FEAT65 | F_NAME, P_AURORA, 0, K_MOUSE, L"Glorious" },
+    // Asus ROG / TUF mice.
+    { 0x0B05, kPidRog0,    PAGE_VENDOR, 0,  0, 65, F_NAME, P_ROG, ROG_PCT, K_MOUSE, L"Asus ROG" },
+    { 0x0B05, kPidRog0s,   PAGE_VENDOR, 0,  0, 65, F_NAME, P_ROG, ROG_STEP, K_MOUSE, L"Asus ROG" },
+    { 0x0B05, kPidRog1s,   PAGE_VENDOR, 0,  1, 65, F_NAME, P_ROG, ROG_CARRY, K_MOUSE, L"Asus ROG Strix Carry" },
+    { 0x0B05, kPidRog2,    PAGE_VENDOR, 0,  2, 65, F_NAME, P_ROG, ROG_PCT, K_MOUSE, L"Asus" },
+    { 0x0B05, kPidRog2s,   PAGE_VENDOR, 0,  2, 65, F_NAME, P_ROG, ROG_STEP, K_MOUSE, L"Asus ROG Gladius II" },
+    { 0x0B05, kPidRog3,    PAGE_VENDOR, 0,  3, 65, F_NAME, P_ROG, ROG_PCT, K_MOUSE, L"Asus" },
+    { 0x0B05, kPidRogOmni, PAGE_VENDOR, 0,  2, 64, F_COL03, P_ROG, ROG_PCT | ROG_OMNI, K_MOUSE, L"Asus ROG" },
     // SteelSeries.
+    { 0x1038, kPidAerox,   PAGE_VENDOR, 0,  3, 2, F_NAME, P_SS_MOUSE, 0, K_MOUSE, L"SteelSeries Aerox / Prime" },
+    { 0x1038, kPidRival3W, PAGE_VENDOR, 0,  3, 3, F_NAME, P_SS_MOUSE, 1, K_MOUSE, L"SteelSeries Rival 3 Wireless" },
+    { 0x1038, kPidRival650, PAGE_VENDOR, 0, 0, 3, F_NAME, P_SS_MOUSE, 1, K_MOUSE, L"SteelSeries Rival 650" },
     { 0x1038, kPidArctis1, 0xFF43, 0x0202, -1, 0, 0, P_SS_LEGACY, 0, K_HEADSET, L"SteelSeries Arctis 1 Wireless" },
     { 0x1038, kPidArctis7X, 0xFF43, 0x0202, -1, 0, 0, P_SS_LEGACY, 0, K_HEADSET, L"SteelSeries Arctis 7X" },
     { 0x1038, kPidArctis7P, 0xFF43, 0x0202, -1, 0, 0, P_SS_LEGACY, 0, K_HEADSET, L"SteelSeries Arctis 7P" },
@@ -1041,7 +1155,7 @@ static const HidModel kHidTable[] = {
     { 0x03F0, kPidFlightH, 0xFF53, 0x0303, -1, 0, 0, P_HX_FLIGHT, 0, K_HEADSET, L"HyperX Cloud Flight" },
     // Corsair VOID / HS.
     { 0x1B1C, kPidCorsair, 0xFFC5, 0x0001, -1, 0, 0, P_CORSAIR, 0, K_HEADSET, L"Corsair" },
-    // Razer mice: the model list is kRazer.
+    // Razer mice and keyboards: the model list is kRazer.
     { 0x1532, nullptr,     PAGE_ANY, 0,    -1, 0, F_USB | F_FEAT91, P_RAZER, 0, K_MOUSE, L"Razer" },
     // PlayStation controllers (USB and Bluetooth).
     { 0x054C, kPidDualSense, 0x0001, 0x0005, -1, 0, 0, P_PS, 1, K_GAMEPAD, L"DualSense" },
@@ -1096,6 +1210,8 @@ static int MatchModel(const HIDD_ATTRIBUTES& a, const HIDP_CAPS& c, const wchar_
         if (m.usage && m.usage != c.Usage) continue;
         if (m.flags & F_OUT_EXACT ? c.OutputReportByteLength != m.out : c.OutputReportByteLength < m.out) continue;
         if ((m.flags & F_FEAT91) && c.FeatureReportByteLength != 91) continue;
+        if ((m.flags & F_FEAT65) && c.FeatureReportByteLength != 65) continue;
+        if ((m.flags & F_COL03) && !ContainsI(path, L"col03")) continue;
         if (m.mi >= 0) {
             wchar_t mi[8];
             wsprintfW(mi, L"mi_%02x", m.mi);
@@ -1115,6 +1231,16 @@ static HppRx* HppRxFor(DEVINST parent, WORD pid) {
     x->parent = parent;
     x->pid = pid;
     return x;
+}
+
+// Name a USB device gives itself. Dongles that only say "2.4G Receiver" are left unnamed.
+static void ProductName(HANDLE h, wchar_t out[128]) {
+    static const wchar_t* const kGeneric[] = { L"2.4", L"usb", L"wireless", L"receiver", L"dongle", L"nordic", L"compx" };
+    out[0] = 0;
+    if (!HidD_GetProductString(h, out, 127 * sizeof(wchar_t))) { out[0] = 0; return; }
+    out[63] = 0;
+    for (const wchar_t* g : kGeneric)
+        if (CompareStringOrdinal(out, Min(lstrlenW(g), lstrlenW(out)), g, -1, TRUE) == CSTR_EQUAL) out[0] = 0;
 }
 
 static void ScanHid() {
@@ -1140,9 +1266,11 @@ static void ScanHid() {
         PHIDP_PREPARSED_DATA pp;
         bool okA = HidD_GetAttributes(h, &a);
         if (HidD_GetPreparsedData(h, &pp)) { HidP_GetCaps(pp, &c); HidD_FreePreparsedData(pp); }
+        int e = okA ? MatchModel(a, c, path, usb) : -1;
+        wchar_t own[128] = {};
+        if (e >= 0 && (kHidTable[e].flags & F_NAME)) ProductName(h, own);
         CloseHandle(h);
         if (!okA) continue;
-        int e = MatchModel(a, c, path, usb);
         // HID++ short-report collection: kept next to the long one of the same USB interface.
         if (e < 0 && a.VendorID == 0x046D && usb && c.UsagePage == 0xFF00 && c.Usage == 0x0001) {
             HIDP_CAPS lc = c;
@@ -1156,7 +1284,8 @@ static void ScanHid() {
         }
         if (e < 0) continue;
         const HidModel& m = kHidTable[e];
-        const wchar_t* name = m.name;
+        const wchar_t* name = own[0] ? own : m.name ? m.name : TR(L"Souris sans fil", L"Wireless mouse");
+        int kind = own[0] && KindFromName(own) == K_KEYBOARD ? K_KEYBOARD : m.kind;
         wchar_t key[64];
         if (m.proto == P_HPP) {
             DEVINST parent;
@@ -1171,12 +1300,13 @@ static void ScanHid() {
             wsprintfW(mi, L"mi_%02x", rm->mi);
             if (!ContainsI(path, mi)) continue;
             name = rm->name;
+            if (rm->pid >> 8 == 2) kind = K_KEYBOARD;
         }
         if (m.proto == P_LOGI) wsprintfW(key, L"logi_%04x", a.ProductID);  // same keys as Sakvolt 0.1
-        else if (m.proto == P_SCY1 || m.proto == P_SCY2) Copy(key, L"scyrox", 64);
+        else if (m.proto == P_SCY2 || (m.proto == P_COMPX && m.arg)) Copy(key, L"scyrox", 64);
         else wsprintfW(key, L"hid_%04x_%04x", a.VendorID, a.ProductID);
         if (KeySeen(key)) continue;  // several matching collections: keep the first one
-        AddDev(key, name, path, m.kind, S_HID, e, a.ProductID);
+        AddDev(key, name, path, kind, S_HID, e, a.ProductID);
     }
     SetupDiDestroyDeviceInfoList(set);
 }
@@ -1351,12 +1481,19 @@ static void Rescan() {
     LeaveCriticalSection(&g_lock);
 }
 
+// Windows only learns the battery of a Bluetooth headset once it is connected, and no HID
+// device shows up then: look for new ones before each read.
+static void PnpDiscover() { ScanPnp(); }
+
 static Reading ReadHid(const Dev& d) {
     const HidModel& m = kHidTable[d.ent];
     switch (m.proto) {
-        case P_LOGI:    return ReadLogitech(d.path, kLogiHs[m.arg], d.online && d.charging ? d.pct : -1);
-        case P_SCY1:    return ReadScyrox1(d.path);
+        case P_LOGI:    return ReadLogitech(d.path, kLogiHs[m.arg], d.pid);
+        case P_COMPX:   return ReadCompx(d.path, m.arg != 0);
         case P_SCY2:    return ReadScyrox2(d.path);
+        case P_AURORA:  return ReadAurora(d.path);
+        case P_PROX2:   return ReadProX2(d.path);
+        case P_ROG:     return ReadRog(d.path, m.arg);
         case P_CORSAIR: return ReadCorsair(d.path);
         case P_RAZER:   return ReadRazer(d.path, d.pid);
         case P_PS:      return ReadPlayStation(d.path, m.arg != 0, d.pid);
@@ -1405,7 +1542,7 @@ static bool PollAll() {
         // Faster retry (15 s) only for the devices of Sakvolt 0.1 (Logitech headsets, Scyrox, XInput).
         if (!r.ok && d.pct < 0) {
             int p = d.src == S_HID ? kHidTable[d.ent].proto : -1;
-            if (p == P_LOGI || p == P_SCY1 || p == P_SCY2 || d.src == S_XINPUT) pending = true;
+            if (p == P_LOGI || p == P_COMPX || p == P_SCY2 || d.src == S_XINPUT) pending = true;
         }
         // Commit each device as soon as it answers: a slow one (BLE, Razer wait) no longer
         // delays the others on screen. The UI only redraws if a shown value changed.
@@ -1424,9 +1561,117 @@ static bool PollAll() {
     return pending;
 }
 
+// --- "Copy diagnostics": what Sakvolt sees on this PC, as text for the clipboard ---
+// Nothing personal: no serial number, no Bluetooth address, no Bluetooth device name (often
+// "Someone's headphones"), no path.
+enum { DIAG_MAX = 24000 };
+static wchar_t* g_out;
+static int g_outLen;
+
+static void Put(const wchar_t* fmt, ...) {
+    if (g_outLen > DIAG_MAX - 1100) return;  // wvsprintf writes 1024 characters at most
+    va_list a;
+    va_start(a, fmt);
+    g_outLen += wvsprintfW(g_out + g_outLen, fmt, a);
+    va_end(a);
+}
+
+static void PutWindow(const wchar_t* label, HWND w) {
+    wchar_t cls[80] = L"none";
+    RECT r = {};
+    DWORD pid = 0, shell = 0;
+    GetClassNameW(w, cls, 80);
+    GetWindowRect(w, &r);
+    GetWindowThreadProcessId(w, &pid);
+    GetWindowThreadProcessId(g_tray, &shell);
+    Put(L"%s%s [%d %d %d %d]%s%s\r\n", label, cls, r.left, r.top, r.right, r.bottom, IsWindowVisible(w) ? L"" : L" hidden",
+        w == g_bar || pid == shell ? L"" : L" other program");
+}
+
+static void PutHid() {
+    GUID guid;
+    HidD_GetHidGuid(&guid);
+    HDEVINFO set = SetupDiGetClassDevsW(&guid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (set == INVALID_HANDLE_VALUE) return;
+    SP_DEVICE_INTERFACE_DATA ifd = { sizeof(ifd) };
+    union { SP_DEVICE_INTERFACE_DETAIL_DATA_W d; BYTE raw[sizeof(DWORD) + 520 * sizeof(wchar_t)]; } det;
+    for (DWORD i = 0; SetupDiEnumDeviceInterfaces(set, nullptr, &guid, i, &ifd); ++i) {
+        det.d.cbSize = sizeof(det.d);
+        if (!SetupDiGetDeviceInterfaceDetailW(set, &ifd, &det.d, sizeof(det), nullptr, nullptr)) continue;
+        HANDLE h = CreateFileW(det.d.DevicePath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        HIDD_ATTRIBUTES a = { sizeof(a) };
+        HIDP_CAPS c = {};
+        PHIDP_PREPARSED_DATA pp;
+        HidD_GetAttributes(h, &a);
+        if (HidD_GetPreparsedData(h, &pp)) { HidP_GetCaps(pp, &c); HidD_FreePreparsedData(pp); }
+        bool usb = false;
+        PathVid(det.d.DevicePath, &usb);
+        wchar_t name[128] = {}, where[16] = L"-";
+        if (usb && !HidD_GetProductString(h, name, 127 * sizeof(wchar_t))) name[0] = 0;
+        CloseHandle(h);
+        for (const wchar_t* q = det.d.DevicePath; *q; ++q)  // "mi_02&col03"
+            if ((q[0] == L'&' || q[0] == L'#') && ((q[1] | 32) == 'm' || (q[1] | 32) == 'c') && ((q[2] | 32) == 'i' || (q[2] | 32) == 'o')) {
+                lstrcpynW(where, q + 1, 12);
+                for (wchar_t* z = where; *z; ++z) if (*z == L'#') { *z = 0; break; }
+                break;
+            }
+        Put(L"  %04X:%04X %s %04X:%04X in %u out %u feature %u %s\r\n", a.VendorID, a.ProductID, where, c.UsagePage, c.Usage,
+            c.InputReportByteLength, c.OutputReportByteLength, c.FeatureReportByteLength, usb ? name : L"(not USB)");
+    }
+    SetupDiDestroyDeviceInfoList(set);
+}
+
+static void Diagnose() {
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, DIAG_MAX * sizeof(wchar_t));
+    if (!mem) return;
+    g_out = (wchar_t*)GlobalLock(mem);
+    g_outLen = 0;
+    static const wchar_t kNt[] = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+    wchar_t build[16] = L"?", rel[16] = L"";
+    DWORD ubr = 0, sz = sizeof(build);
+    RegGetValueW(HKEY_LOCAL_MACHINE, kNt, L"CurrentBuildNumber", RRF_RT_REG_SZ, nullptr, build, &sz);
+    sz = sizeof(rel);
+    RegGetValueW(HKEY_LOCAL_MACHINE, kNt, L"DisplayVersion", RRF_RT_REG_SZ, nullptr, rel, &sz);
+    sz = sizeof(ubr);
+    RegGetValueW(HKEY_LOCAL_MACHINE, kNt, L"UBR", RRF_RT_REG_DWORD, nullptr, &ubr, &sz);
+    Put(L"Sakvolt " SAKVOLT_WIDE L", Windows build %s.%u %s\r\n\r\n", build, ubr, rel);
+
+    Put(L"Taskbar: %u dpi, %d screen(s), %s\r\n", g_dpi, GetSystemMetrics(SM_CMONITORS), g_iconOn ? L"icon next to the clock" : L"widget");
+    PutWindow(L"  ", g_tray);
+    int k = 0;
+    for (HWND c = g_tray ? GetWindow(g_tray, GW_CHILD) : nullptr; c && k < 24; c = GetWindow(c, GW_HWNDNEXT), ++k)
+        PutWindow(L"    ", c);
+
+    Put(L"\r\nDevices:\r\n");
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < g_devCount; ++i) {
+        const Dev& d = g_dev[i];
+        static const wchar_t* const kSrc[] = { L"USB dongle", L"Logitech HID++", L"Bluetooth LE", L"Bluetooth", L"XInput" };
+        static const wchar_t* const kKind[] = { L"headset", L"mouse", L"keyboard", L"controller", L"other" };
+        bool bt = d.src == S_GATT || d.src == S_PNP;
+        wchar_t pct[16] = L"no level";
+        if (d.pct >= 0) wsprintfW(pct, L"%d%%", d.pct);
+        Put(L"  %s (%s, %04X) %s%s%s%s", bt ? kKind[d.kind] : d.name, kSrc[d.src], d.pid, pct,
+            d.charging ? L" charging" : L"", d.online ? L"" : L" no answer", IsHidden(d.key) ? L" unticked" : L"");
+        for (const LogiTrack& t : g_logi)
+            if (d.src == S_HID && kHidTable[d.ent].proto == P_LOGI && t.valid && t.pid == d.pid)
+                Put(L", %d mV (average %d)", t.raw, t.mv16 / 16);
+        Put(L"\r\n");
+    }
+    if (!g_devCount) Put(L"  none\r\n");
+    LeaveCriticalSection(&g_lock);
+
+    Put(L"\r\nHID:\r\n");
+    PutHid();
+    GlobalUnlock(mem);
+    if (!PostMessageW(g_main, WM_APP_DIAG, 0, (LPARAM)mem)) GlobalFree(mem);
+}
+
 static DWORD WINAPI Worker(void*) {
     HANDLE evs[2] = { g_evQuit, g_evWake };
     bool first = true;
+    DWORD lastPnp = 0;
     for (;;) {
         if (InterlockedExchange(&g_rescan, 0)) {
             // Give Windows time to finish installing the interface that just arrived
@@ -1435,8 +1680,14 @@ static DWORD WINAPI Worker(void*) {
             first = false;
             Rescan();
             PostMessageW(g_main, WM_APP_UPDATE, 0, 0);  // device names first, levels as they come
+            lastPnp = GetTickCount();
+        } else if (GetTickCount() - lastPnp >= POLL_MS - 5000) {
+            PnpDiscover();
+            lastPnp = GetTickCount();
         }
         bool pending = PollAll();
+        InterlockedExchange(&g_ready, 1);
+        if (InterlockedExchange(&g_diag, 0)) Diagnose();
         PostMessageW(g_main, WM_APP_UPDATE, 0, 0);
         // Give unused pages back to the system between two reads.
         SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
@@ -1449,12 +1700,11 @@ static DWORD WINAPI Worker(void*) {
 // Taskbar widget
 // ---------------------------------------------------------------------------------------
 
-struct Item { int kind; wchar_t text[8]; bool bolt; bool dim; COLORREF color; int x0, x1; };
+struct Item { int kind; int pct; wchar_t text[8]; bool bolt; bool dim; COLORREF color; int x0, x1; };
 
 static Item  g_items[MAX_DEV];
 static int   g_itemCount;
 static wchar_t g_lastSig[256];
-static UINT  g_dpi;
 static HFONT g_fIcon, g_fText, g_fPad;
 static bool  g_padEmoji;  // controller drawn with U+1F3AE from Segoe UI Emoji (Xbox-like outline)
 static bool  g_light;
@@ -1526,6 +1776,7 @@ static bool BuildItems() {
             if (d.kind != order[o] || d.pct < 0 || IsHidden(d.key)) continue;
             Item& it = g_items[g_itemCount++];
             it.kind = d.kind;
+            it.pct = d.pct;
             wsprintfW(it.text, d.approx ? L"~%d%%" : L"%d%%", d.pct);
             it.bolt = d.charging;
             it.dim = !d.online;
@@ -1534,10 +1785,49 @@ static bool BuildItems() {
             if (sl < 230) sl += wsprintfW(sig + sl, L"%d%s%d%d|", it.kind, it.text, it.bolt, it.dim);
         }
     LeaveCriticalSection(&g_lock);
+    // Nothing to show (no device, none has answered yet, all unticked): keep a small grey
+    // battery, otherwise Sakvolt looks broken and its menu is out of reach.
+    if (!g_itemCount && g_ready) {
+        Item& it = g_items[g_itemCount++];
+        ZeroMemory(&it, sizeof(it));
+        it.kind = K_NONE;
+        it.dim = true;
+        it.color = g_light ? RGB(0, 0, 0) : RGB(255, 255, 255);
+        sig[sl++] = L'-';
+    }
     sl += wsprintfW(sig + sl, L"%u%d", g_dpi, g_light);
     if (!lstrcmpW(sig, g_lastSig)) return false;
     Copy(g_lastSig, sig, 256);
     return true;
+}
+
+// Another program's widget may already sit left of the clock (TrafficMonitor...): go next to it.
+static int AvoidOthers(int x, int w, int barW) {
+    DWORD shell = 0, pid = 0;
+    GetWindowThreadProcessId(g_tray, &shell);
+    for (int pass = 0; pass < 4; ++pass) {
+        int was = x;
+        for (HWND c = GetWindow(g_tray, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {
+            GetWindowThreadProcessId(c, &pid);
+            RECT r;
+            if (c == g_bar || pid == shell || !IsWindowVisible(c) || !GetWindowRect(c, &r)) continue;
+            MapWindowPoints(nullptr, g_tray, (POINT*)&r, 2);
+            if (r.right > r.left && r.right - r.left < barW / 2 && r.left < x + w && r.right > x) x = r.left - w;
+        }
+        if (x == was) break;
+    }
+    return x;
+}
+
+// Hidden, moved, or covered: on some PCs the Windows 11 taskbar puts its own content back on
+// top of the widget, which then stays invisible.
+static bool Disturbed(const RECT& pos) {
+    RECT me, r, o;
+    if (!(GetWindowLongW(g_bar, GWL_STYLE) & WS_VISIBLE) || !GetWindowRect(g_bar, &me)) return true;
+    for (HWND c = GetWindow(g_bar, GW_HWNDPREV); c; c = GetWindow(c, GW_HWNDPREV))
+        if (IsWindowVisible(c) && GetWindowRect(c, &r) && IntersectRect(&o, &r, &me)) return true;
+    MapWindowPoints(nullptr, g_tray, (POINT*)&me, 2);
+    return me.left != pos.left || me.top != pos.top;
 }
 
 static void Position(int w, int h) {
@@ -1550,17 +1840,100 @@ static void Position(int w, int h) {
         MapWindowPoints(nullptr, g_tray, (POINT*)&nr, 2);
         if (nr.right > nr.left) x = nr.left - w;
     }
-    x += (int)RegGetDword(L"OffsetX", 0);
+    x = AvoidOthers(x, w, tc.right) + (int)RegGetDword(L"OffsetX", 0);
     int y = (tc.bottom - h) / 2;
     RECT pos = { x, y, w, h };
-    if (EqualRect(&pos, &g_lastPos)) return;
+    if (EqualRect(&pos, &g_lastPos) && !Disturbed(pos)) return;
     g_lastPos = pos;
     SetWindowPos(g_bar, HWND_TOP, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
+// --- Fallback: icon in the notification area ---
+// Used when there is no room for the widget (vertical taskbar), when Windows refuses it, or
+// when asked for in the menu. Shows the lowest level as a number.
+static wchar_t g_tipText[1024];
+
+static bool IconMode() {
+    if (g_iconWanted) return true;
+    if (!g_tray) return false;
+    RECT tc;
+    return !g_bar || (GetClientRect(g_tray, &tc) && tc.bottom > tc.right);
+}
+
+static HICON DrawLevelIcon() {
+    const Item* low = nullptr;
+    for (int i = 0; i < g_itemCount; ++i)
+        if (!low || (g_items[i].pct < low->pct && !g_items[i].dim) || (low->dim && !g_items[i].dim)) low = &g_items[i];
+    int n = GetSystemMetricsForDpi(SM_CXSMICON, g_dpi ? g_dpi : 96);
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = n;
+    bi.bmiHeader.biHeight = -n;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    DWORD* px = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void**)&px, nullptr, 0);
+    if (!bmp) { DeleteDC(dc); return nullptr; }
+    HGDIOBJ oldBmp = SelectObject(dc, bmp);
+    bool num = low && low->kind != K_NONE;
+    wchar_t t[8];
+    if (num) wsprintfW(t, L"%d", low->pct);
+    else { t[0] = kGlyph[K_NONE]; t[1] = 0; }
+    HFONT f = num ? MakeFont(L"Segoe UI Semibold", L"Segoe UI", low->pct > 99 ? n * 9 / 16 : n * 13 / 16) : nullptr;
+    HGDIOBJ oldFont = SelectObject(dc, num ? f : g_fIcon);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(255, 255, 255));
+    RECT r = { 0, 0, n, n };
+    DrawTextW(dc, t, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_NOCLIP);
+    GdiFlush();
+    COLORREF c = low ? low->color : RGB(255, 255, 255);
+    DWORD rgb = (GetRValue(c) << 16) | (GetGValue(c) << 8) | GetBValue(c);
+    for (int i = 0; i < n * n; ++i) px[i] = ((px[i] & 0xFF) << 24) | rgb;
+    SelectObject(dc, oldFont);
+    SelectObject(dc, oldBmp);
+    if (f) DeleteObject(f);
+    DeleteDC(dc);
+    ICONINFO ii = { TRUE, 0, 0, CreateBitmap(n, n, 1, 1, nullptr), bmp };
+    HICON ic = CreateIconIndirect(&ii);
+    DeleteObject(ii.hbmMask);
+    DeleteObject(bmp);
+    return ic;
+}
+
+enum { ICON_OFF, ICON_DRAW, ICON_TIP };
+static void TrayIcon(int what) {
+    typedef BOOL (WINAPI* PFN_Notify)(DWORD, NOTIFYICONDATAW*);
+    static PFN_Notify notify;  // shell32 is only loaded by those who need the icon
+    if (what != ICON_DRAW && !g_iconOn) return;
+    if (!notify) {
+        HMODULE m = LoadLibraryExW(L"shell32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (m) notify = (PFN_Notify)GetProcAddress(m, "Shell_NotifyIconW");
+        if (!notify) return;
+    }
+    static NOTIFYICONDATAW nd;
+    nd.cbSize = sizeof(nd);
+    nd.hWnd = g_main;
+    nd.uID = 1;
+    nd.uFlags = NIF_MESSAGE | NIF_TIP | (what == ICON_DRAW ? NIF_ICON : 0);
+    nd.uCallbackMessage = WM_APP_ICON;
+    Copy(nd.szTip, g_tipText[0] ? g_tipText : kAppName, 128);
+    if (what == ICON_OFF) { notify(NIM_DELETE, &nd); g_iconOn = false; return; }
+    if (what == ICON_DRAW) nd.hIcon = DrawLevelIcon();
+    if (!g_iconOn || !notify(NIM_MODIFY, &nd)) g_iconOn = notify(NIM_ADD, &nd) != FALSE;
+    if (what == ICON_DRAW && nd.hIcon) DestroyIcon(nd.hIcon);
+}
+
 static void Render(bool force) {
-    if (!g_bar) return;
     EnsureFonts();
+    if (IconMode()) {
+        if (g_bar) ShowWindow(g_bar, SW_HIDE);
+        SetRectEmpty(&g_lastPos);
+        if (BuildItems() || force || !g_iconOn) TrayIcon(ICON_DRAW);
+        return;
+    }
+    if (g_iconOn) { TrayIcon(ICON_OFF); force = true; }
+    if (!g_bar) return;
     if (!BuildItems() && !force) { if (g_itemCount) Position(g_lastPos.right, g_lastPos.bottom); return; }
 
     if (!g_itemCount) { ShowWindow(g_bar, SW_HIDE); SetRectEmpty(&g_lastPos); return; }
@@ -1663,7 +2036,7 @@ static void Render(bool force) {
 }
 
 static void UpdateTooltip() {
-    static wchar_t text[1024];
+    wchar_t* text = g_tipText;
     int n = 0;
     EnterCriticalSection(&g_lock);
     for (int i = 0; i < g_devCount && n < 900; ++i) {
@@ -1673,12 +2046,13 @@ static void UpdateTooltip() {
                        d.charging ? TR(L" (en charge)", L" (charging)") : L"", d.online ? L"" : TR(L" (en veille)", L" (asleep)"));
     }
     LeaveCriticalSection(&g_lock);
-    if (!n) Copy(text, kAppName, 1024);
+    if (!n) Copy(text, TR(L"Sakvolt : aucune batterie lue pour l'instant", L"Sakvolt: no battery read yet"), 1024);
     TOOLINFOW ti = { sizeof(ti) };
     ti.hwnd = g_main;
     ti.uId = (UINT_PTR)g_bar;
     ti.lpszText = text;
     SendMessageW(g_tip, TTM_UPDATETIPTEXTW, 0, (LPARAM)&ti);
+    TrayIcon(ICON_TIP);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1713,6 +2087,10 @@ static bool ToggleMenuItem(UINT id) {
     if (id == ID_AUTOSTART) {
         on = !AutostartEnabled();
         SetAutostart(on);
+    } else if (id == ID_ICON) {
+        on = g_iconWanted = !g_iconWanted;
+        RegSetDword(L"TrayIcon", on);
+        Render(true);
     } else if (id >= ID_DEV0 && id < (UINT)(ID_DEV0 + g_menuKeyCount)) {
         const wchar_t* key = g_menuKeys[id - ID_DEV0];
         on = IsHidden(key);  // hidden -> becomes shown
@@ -1743,6 +2121,7 @@ static LRESULT CALLBACK MenuHook(int code, WPARAM wp, LPARAM lp) {
 }
 
 static void ShowMenu() {
+    if (g_menu) return;  // already open
     HMENU m = CreatePopupMenu();
     Dev snap[MAX_DEV];
     EnterCriticalSection(&g_lock);
@@ -1766,6 +2145,8 @@ static void ShowMenu() {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_REFRESH, TR(L"Actualiser", L"Refresh"));
     AppendMenuW(m, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), ID_AUTOSTART, TR(L"Lancer au d\x00E9marrage", L"Start with Windows"));
+    AppendMenuW(m, MF_STRING | (g_iconWanted ? MF_CHECKED : 0), ID_ICON, TR(L"Ic\x00F4ne pr\x00E8s de l'heure", L"Icon next to the clock"));
+    AppendMenuW(m, MF_STRING, ID_DIAG, TR(L"Copier le diagnostic", L"Copy diagnostics"));
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_UNINSTALL, TR(L"D\x00E9sinstaller", L"Uninstall"));
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -1800,7 +2181,8 @@ static void ShowMenu() {
         DestroyWindow(g_main);
     }
     else if (cmd == ID_REFRESH) { InterlockedExchange(&g_rescan, 1); SetEvent(g_evWake); }
-    else if (cmd == ID_AUTOSTART) SetAutostart(!AutostartEnabled());
+    else if (cmd == ID_DIAG) { InterlockedExchange(&g_diag, 1); SetEvent(g_evWake); }
+    else if (cmd == ID_AUTOSTART || cmd == ID_ICON) ToggleMenuItem(cmd);
     else if (cmd >= ID_DEV0 && cmd < ID_DEV0 + n) { SetHidden(snap[cmd - ID_DEV0].key, !IsHidden(snap[cmd - ID_DEV0].key)); Render(true); }
 }
 
@@ -1827,7 +2209,7 @@ static void AttachToTaskbar() {
     if (!g_tray) return;
     g_bar = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE, L"SakvoltBar", nullptr,
                             WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 1, 1, g_tray, nullptr, g_inst, nullptr);
-    if (!g_bar) return;
+    if (!g_bar) { Render(false); UpdateTooltip(); return; }  // refused: icon instead, tried again by the timer
     TOOLINFOW ti = { sizeof(ti) };
     ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
     ti.hwnd = g_main;
@@ -1843,6 +2225,7 @@ static void AttachToTaskbar() {
 static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == g_msgTaskbarCreated && msg) {  // explorer.exe restarted
         g_dpi = 0;
+        g_iconOn = false;  // the icon went away with the old taskbar
         AttachToTaskbar();
         return 0;
     }
@@ -1854,8 +2237,27 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_TIMER:
             if (!g_bar || !IsWindow(g_bar)) AttachToTaskbar();
-            else if (g_itemCount) { EnsureFonts(); if (!BuildItems()) Position(g_lastPos.right, g_lastPos.bottom); else Render(true); }
+            else Render(false);
             return 0;
+        case WM_APP_MENU:   // Sakvolt launched a second time
+            ShowMenu();
+            return 0;
+        case WM_APP_ICON:
+            if (LOWORD(lp) == WM_LBUTTONUP || LOWORD(lp) == WM_RBUTTONUP) ShowMenu();
+            return 0;
+        case WM_APP_DIAG: {
+            bool ok = OpenClipboard(h) != FALSE;
+            if (ok) {
+                EmptyClipboard();
+                ok = SetClipboardData(CF_UNICODETEXT, (HGLOBAL)lp) != nullptr;
+                CloseClipboard();
+            }
+            if (!ok) { GlobalFree((HGLOBAL)lp); return 0; }
+            MessageBoxW(h, TR(L"Diagnostic copi\x00E9. Collez-le (Ctrl+V) dans votre message.\n\nIl d\x00E9crit la barre des t\x00E2ches et les appareils USB branch\x00E9s, rien de personnel.",
+                              L"Diagnostics copied. Paste them (Ctrl+V) in your message.\n\nThey describe the taskbar and the USB devices plugged in, nothing personal."),
+                        kAppName, MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND);
+            return 0;
+        }
         case WM_SETTINGCHANGE:
         case WM_THEMECHANGED:
             if (g_light != SystemLight()) { g_light = !g_light; Render(true); }
@@ -1880,7 +2282,16 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\Sakvolt.SingleInstance");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        // Already running: open its menu, so that a second double-click does something.
+        if (HWND w = FindWindowW(L"SakvoltMain", nullptr)) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(w, &pid);
+            AllowSetForegroundWindow(pid);
+            PostMessageW(w, WM_APP_MENU, 0, 0);
+        }
+        return 0;
+    }
 
     g_inst = inst;
     g_fr = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_FRENCH;
@@ -1888,6 +2299,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     g_evWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_evQuit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_light = SystemLight();
+    g_iconWanted = RegGetDword(L"TrayIcon", 0) != 0;
     g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_WIN95_CLASSES };
@@ -1929,6 +2341,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     }
 
     SetEvent(g_evQuit);
+    TrayIcon(ICON_OFF);
     WaitForSingleObject(worker, 3000);
     if (g_bar && IsWindow(g_bar)) DestroyWindow(g_bar);
     ReleaseMutex(single);
