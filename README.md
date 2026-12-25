@@ -22,7 +22,7 @@ If there is no "Run anyway" and the message mentions **Smart App Control**, Wind
 
 ## Ultra light
 
-- A single 92 KB file, no installation.
+- A single 88 KB file, no installation.
 - About 2 MB of memory and 0 % CPU: it reads the batteries once a minute, then sleeps.
 - Does not use the graphics card.
 
