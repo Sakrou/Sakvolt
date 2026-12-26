@@ -5,7 +5,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'test-*']
     tags: ['v*']
   pull_request:
 
@@ -31,17 +31,46 @@ jobs:
       - name: Only DLLs that every Windows has
         run: |
           objdump -p Sakvolt.exe | grep 'DLL Name' | sort -u
-          if objdump -p Sakvolt.exe | grep -i 'DLL Name' | grep -v -i -E 'api-ms-win-crt-|(kernel32|user32|gdi32|setupapi|hid|cfgmgr32|advapi32|comctl32|uxtheme|msvcrt)\.dll'; then
+          if objdump -p Sakvolt.exe | grep -i 'DLL Name' | grep -v -i -E '(kernel32|user32|gdi32|hid|cfgmgr32|imm32)\.dll'; then
             echo 'This DLL is missing on a normal PC'; exit 1
           fi
       - uses: actions/upload-artifact@v4
         with:
           name: Sakvolt
           path: Sakvolt.exe
+      - name: Build with fake devices, for the tests below
+        run: SAKVOLT_FLAGS=-DSAKVOLT_DEMO SAKVOLT_OUT=SakvoltDemo.exe sh build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SakvoltDemo
+          path: SakvoltDemo.exe
+
+  # Starts the program on the taskbars of Windows 10 (Server 2022 has it) and Windows 11 (Server 2025).
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: SakvoltDemo
+      - name: Run
+        shell: powershell
+        run: ./tests/run_windows.ps1 SakvoltDemo.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screen-${{ matrix.os }}
+          path: "*.png"
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write

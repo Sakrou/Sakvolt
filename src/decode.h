@@ -439,4 +439,123 @@ static Reading DecodeHpp1001(const BYTE* o) {
     return Value(Interp(kHppMv, kHppPct, 13, v), (o[2] & 0x80) && (o[2] & 0x07) == 0);
 }
 
+// ---------------------------------------------------------------------------------------
+// Logitech headsets speaking "Centurion" (G522, G325, PRO X 3, ASTRO A20 X): frame 50 23
+// [length] 00 [payload]. Payload to the receiver: feature index, function | software ID,
+// parameters. The headset is reached through the receiver's bridge feature: bridge, 10 |
+// software ID, 00, size, 00, then the same thing. Solaar, HeadsetControl, HaloBattery.
+// ---------------------------------------------------------------------------------------
+enum { CENT_OTHER, CENT_DATA, CENT_GONE };
+enum { CENT_SW = 0x06 };
+
+// bridge 0: asked to the receiver itself. *par: offset of the parameters in b.
+static int CentReply(const BYTE* b, int n, BYTE bridge, BYTE feat, BYTE fn, int* par) {
+    if (n < 8 || b[0] != 0x50 || b[1] != 0x23 || b[3] != 0x00 || b[2] < 3 || b[2] + 3 > n) return CENT_OTHER;
+    const BYTE* p = b + 4;
+    BYTE echo = fn | CENT_SW;
+    if (!bridge) {
+        if (p[0] == 0xFF && p[1] == feat && p[2] == echo) return CENT_GONE;
+        *par = 6;
+        return p[0] == feat && p[1] == echo ? CENT_DATA : CENT_OTHER;
+    }
+    if (p[0] == 0xFF && p[1] == bridge && p[2] == (0x10 | CENT_SW)) return CENT_GONE;  // refused: headset off
+    if (p[0] != bridge) return CENT_OTHER;
+    if (!p[1] && !p[2] && !p[3]) return CENT_GONE;                                      // it just left
+    if (n < 16 || p[1] != 0x10 || p[2] || p[4]) return CENT_OTHER;
+    if (p[5] == 0xFF && p[6] == feat && p[7] == echo) return CENT_GONE;
+    *par = 11;
+    return p[5] == feat && p[6] == echo ? CENT_DATA : CENT_OTHER;
+}
+static Reading DecodeCenturion(const BYTE* p) {  // battery feature 0104: %, ?, state (1, 2 charging, 3 full)
+    return p[0] >= 1 && p[0] <= 100 ? Value(p[0], p[2] == 1 || p[2] == 2) : NoReading();
+}
+
+// ---------------------------------------------------------------------------------------
+// Razer headsets, report 02: 02 st seq 00 00 00 len 00 00 route cmd 01 count value .. [62] = XOR.
+// route 80 = the headset, 00 = its receiver. st 02 done, 01 / 03 busy. OpenRazer pull requests.
+// Returns the value, RZ_BUSY, or -1 (refused); RZ_OTHER: not the answer to this request.
+// ---------------------------------------------------------------------------------------
+enum { RZH_BUSY = -2, RZH_OTHER = -3 };
+static BYTE Xor(const BYTE* b, int from, int to) {
+    BYTE x = 0;
+    for (int i = from; i <= to; ++i) x ^= b[i];
+    return x;
+}
+static int RazerHsValue(const BYTE* b, int n, const BYTE* req) {
+    if (n < 64 || b[0] != 0x02 || b[2] != req[2] || b[9] != req[9] || b[10] != req[10] || b[11] != 0x01) return RZH_OTHER;
+    BYTE sum = Xor(b, 1, 61);
+    if (b[62] != sum && b[62] != (BYTE)(sum ^ b[0])) return RZH_OTHER;  // both ways of counting exist
+    if (b[1] == 0x01 || b[1] == 0x03) return RZH_BUSY;
+    return b[1] == 0x02 && b[12] && b[6] == b[12] + 4 ? b[13] : -1;
+}
+// BlackShark V3 X HyperSpeed, feature report 07: [10] = value, [62] = XOR of 3..60.
+static int RazerV3xValue(const BYTE* b, const BYTE* req) {
+    if (b[0] != 0x07 || b[2] != req[2] || b[7] != req[7] || b[8] != req[8] || b[62] != Xor(b, 3, 60)) return RZH_BUSY;
+    return b[1] == 0x02 ? b[10] : b[1] <= 0x01 ? RZH_BUSY : -1;
+}
+
+// ---------------------------------------------------------------------------------------
+// Airoha dongles (Audeze Maxwell, AKG, Skullcandy): input report 07 [n] 80 [n bytes], part of a
+// stream of messages 05 type len(2) id(2) payload. Battery: 05 5D 05 00 D6 0C 00 role %.
+// Returns the level, -1 = not there yet, -2 = refused (no headset). HeadsetControl, HaloBattery.
+// ---------------------------------------------------------------------------------------
+static int RaceLevel(const BYTE* s, int n) {
+    for (int i = 0; i + 4 <= n;) {
+        if (s[i] != 0x05 || s[i + 1] < 0x5A || s[i + 1] > 0x5D) { ++i; continue; }
+        int len = s[i + 2] | s[i + 3] << 8;
+        if (i + 4 + len > n) return -1;
+        const BYTE* m = s + i + 4;
+        if (len >= 3 && m[0] == 0xD6 && m[1] == 0x0C) {
+            if (s[i + 1] == 0x5B && m[2]) return -2;
+            if (s[i + 1] == 0x5D && len >= 5 && !m[2] && m[4] <= 100) return m[4];
+        }
+        i += 4 + len;
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------------------
+// Corsair receivers (mice, keyboards): 08 | slot, 02, property -> [slot] 02 status value (4 bytes,
+// little-endian). The answer does not name the property. ckb-next, OpenLinkHub.
+// ---------------------------------------------------------------------------------------
+enum { BRAGI_LEVEL = 0x0F, BRAGI_POWER = 0x10, BRAGI_PRODUCT = 0x12, BRAGI_LINKED = 0x36 };
+static bool BragiIs(const BYTE* b, int n, BYTE target) {
+    return n >= 7 && b[1] == 0x02 && (b[0] == target || b[0] == (target & 7));
+}
+static int BragiValue(const BYTE* b) {  // -1: no such property
+    return b[2] || b[6] ? -1 : b[3] | b[4] << 8 | b[5] << 16;
+}
+
+// ---------------------------------------------------------------------------------------
+// Attack Shark and other brands on the 1D57 receivers: the mouse sends 03 model 40 state level
+// every 2 s. State 01 on battery, 02 / 03 on external power (level frozen). Models 10 and 85
+// may count in tens. attackshark-battery-windows, OpenMouse, HaloBattery.
+// ---------------------------------------------------------------------------------------
+static const wchar_t* XentaBrand(BYTE model) {
+    static const BYTE kShark[] = { 0x55, 0x4E, 0xE5, 0x10, 0x07, 0x08, 0x24, 0x0E, 0x01, 0x4D, 0x85, 0xB1, 0xBE, 0x02, 0x06, 0xEA, 0 };
+    static const BYTE kDelux[] = { 0x20, 0x30, 0x50, 0x3D, 0 };
+    static const BYTE kInphic[] = { 0x73, 0x74, 0x95, 0x41, 0x92, 0x42, 0x90, 0x93, 0x99, 0 };
+    static const BYTE kFury[] = { 0x66, 0x05, 0xC2, 0xC3, 0xC9, 0x77, 0x9F, 0 };
+    for (const BYTE* p = kShark; *p; ++p) if (*p == model) return L"Attack Shark";
+    for (const BYTE* p = kDelux; *p; ++p) if (*p == model) return L"Delux";
+    for (const BYTE* p = kInphic; *p; ++p) if (*p == model) return L"Inphic";
+    for (const BYTE* p = kFury; *p; ++p) if (*p == model) return L"FURYCUBE";
+    return model == 0x47 ? L"IO Nova SE" : model == 0xBC ? L"MAMBASNAKE M3" : nullptr;
+}
+static bool XentaIs(const BYTE* b, int n) {
+    return n >= 5 && b[0] == 0x03 && (b[2] == 0x40 || b[2] == 0x41 || b[2] == 0x43);
+}
+static Reading DecodeXenta(const BYTE* b) {
+    int l = b[4];
+    if (!XentaBrand(b[1])) return NoReading();
+    if (b[1] == 0x10) {  // X6 / R1: tens, no charging state
+        Reading r = Value(l * 10, false);
+        r.approx = true;
+        return l >= 1 && l <= 10 ? r : NoReading();
+    }
+    if (b[3] == 0x02 || b[3] == 0x03) return Value(-1, true);
+    if (b[3] != 0x01 || l < 1 || l > 100 || (l <= 10 && (b[1] == 0x24 || b[1] == 0x85))) return NoReading();
+    return Value(l, false);
+}
+
 #endif

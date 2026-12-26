@@ -7,7 +7,7 @@ rc /nologo /fo bin\app.res res\app.rc || exit /b 1
 cl /nologo /std:c++17 /O1 /GS- /GR- /EHs-c- /W3 /DUNICODE /D_UNICODE src\main.cpp bin\app.res ^
    /Fobin\ /FeSakvolt.exe ^
    /link /SUBSYSTEM:WINDOWS /MANIFEST:NO /OPT:REF /OPT:ICF ^
-   user32.lib gdi32.lib setupapi.lib hid.lib cfgmgr32.lib advapi32.lib comctl32.lib uxtheme.lib || exit /b 1
+   user32.lib gdi32.lib hid.lib cfgmgr32.lib advapi32.lib imm32.lib || exit /b 1
 del bin\app.res bin\main.obj 2>nul
 rmdir bin 2>nul
 echo OK : Sakvolt.exe

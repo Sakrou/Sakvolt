@@ -1,0 +1,11 @@
+; Registry functions taken from kernel32.dll, which every process has, instead of
+; advapi32.dll: loading that one costs 180 KB of memory.
+LIBRARY KERNEL32.dll
+EXPORTS
+RegCloseKey
+RegCreateKeyExW
+RegDeleteTreeW
+RegDeleteValueW
+RegGetValueW
+RegOpenKeyExW
+RegSetValueExW

@@ -14,6 +14,7 @@
 #include <string.h>
 #include <initializer_list>
 #include "../src/decode.h"
+#include "../src/ask.h"
 
 static int g_run, g_fail;
 
@@ -373,7 +374,164 @@ static void TestMice() {
     CheckTrue("prox2 ack is not the answer", !ProX2IsAnswer(Frame{ 0x51, 0x03 }.b, 64));
 }
 
+// Runs a chain of kAsk on the given answers, the way ReadAsk does.
+static Reading Chain(int first, std::initializer_list<Frame> answers) {
+    Reading r = NoReading();
+    const Ask* a = &kAsk[first];
+    for (const Frame& f : answers) {
+        while ((a->flags & A_IO) == A_SEND) ++a;
+        if (!AskIsAnswer(*a, f.b, 64) || !AskApply(*a, f.b, &r) || !(a->flags & A_MORE)) return r;
+        ++a;
+    }
+    return r;
+}
+
+static void TestAsk() {
+    // The Q_xxx names must point at the first line of a chain, and at the right one.
+    static const struct { int q; BYTE at, val; } kStart[] = {
+        { Q_HX_NG2, 1, 0x46 }, { Q_HX_C3, 1, 0x82 }, { Q_HX_C3S, 0, 0x0C }, { Q_HX_STINGER, 8, 0x82 }, { Q_CSR_HS, 1, 0x09 },
+        { Q_CSR_VOID2, 1, 0x08 }, { Q_A50_G4, 1, 0x54 }, { Q_A50_G5, 5, 0x0C }, { Q_NOVA_ELITE, 1, 0xB0 }, { Q_SONY, 6, 0x96 },
+        { Q_SONY_BUDS, 13, 0xA1 }, { Q_RZ_V2PRO, 1, 0x0A }, { Q_CMEDIA, 0, 0x55 }, { Q_JBL, 0, 0x88 }, { Q_ROG_HS, 2, 0x07 },
+        { Q_ROG_SPEEDNOVA, 2, 0x07 }, { Q_ROG_OPEN, 2, 0x12 }, { Q_FINAL, 2, 0xA4 }, { Q_VAXEE, 2, 0x0B }, { Q_SORA, 1, 0x15 },
+        { Q_TEN, 1, 0x13 }, { Q_CM, 1, 0x46 }, { Q_ZOWIE, 1, 0xA5 }, { Q_ROCCAT, 1, 0x90 }, { Q_MSI, 1, 0x0F }, { Q_REDRAGON, 1, 0x80 },
+        { Q_RY, 1, 0xF7 }, { Q_ROG_KB, 1, 0x12 }, { Q_ROG_FALCHION, 1, 0x12 }, { Q_AULA, 1, 0x4A }, { Q_SONIX, 1, 0x20 }, { Q_8BITDO, 2, 0x20 },
+        { Q_FLYDIGI, 0, 0x00 }, { Q_FLYDIGI_A5, 0, 0x03 }, { Q_FLYDIGI_A6, 0, 0x00 }, { Q_NOVA2, 1, 0x01 }, { Q_SUPERNOVA, 0, 0x07 },
+    };
+    int starts = 0;
+    for (int i = 0; i < Q_COUNT; ++i) starts += !i || !(kAsk[i - 1].flags & A_MORE);
+    CheckTrue("every chain has a name", starts == (int)(sizeof(kStart) / sizeof(kStart[0])));
+    CheckTrue("the last chain ends", !(kAsk[Q_COUNT - 1].flags & A_MORE));
+    for (const auto& k : kStart)
+        CheckTrue("chain start", (!k.q || !(kAsk[k.q - 1].flags & A_MORE)) && kAsk[k.q].req[k.at] == k.val);
+
+    // Requests: checksum in the last byte, report ID 0 in front on 65-byte reports only.
+    BYTE b[128] = {};
+    CheckTrue("aula request", AskRequest(kAsk[Q_AULA], b, 20) == 20 && b[0] == 0x13 && b[2] == 0x01 && b[19] == 0x5E);
+    BYTE c[128] = {};
+    CheckTrue("sonix request", AskRequest(kAsk[Q_SONIX], c, 33) == 33 && c[1] == 0x20 && c[32] == 0x21);
+    BYTE d[128] = {};
+    CheckTrue("void v2 request, id 0", AskRequest(kAsk[Q_CSR_VOID2], d, 65) == 5 && !d[0] && d[1] == 0x02 && d[4] == 0x13);
+    BYTE e[128] = {};
+    CheckTrue("void v2 request", AskRequest(kAsk[Q_CSR_VOID2], e, 64) == 4 && e[0] == 0x02 && e[3] == 0x13);
+
+    Check("haste", Chain(Q_HX_NG2, { { 0x46, 0, 0, 0, 1 }, { 0x51, 0, 0, 0, 77, 1 } }), true, 77, true);
+    Check("haste off", Chain(Q_HX_NG2, { { 0x46, 0, 0, 1, 0 }, { 0x51, 0, 0, 0, 77 } }), false, 0, false);
+    Check("cloud 3", Chain(Q_HX_C3, { { 0x66, 0x82, 1 }, { 0x66, 0x89, 0, 0, 64 }, { 0x66, 0x8A, 1 } }), true, 64, true);
+    Check("cloud 3, no charging answer", Chain(Q_HX_C3, { { 0x66, 0x82, 1 }, { 0x66, 0x89, 0, 0, 64 } }), true, 64, false);
+    Check("cloud 3 off", Chain(Q_HX_C3, { { 0x66, 0x82, 0 }, { 0x66, 0x89, 0, 0, 64 } }), false, 0, false);
+    Check("cloud 3s", Chain(Q_HX_C3S, { { 0x0C, 2, 3, 1, 0, 0x02, 2 }, { 0x0C, 2, 3, 1, 0, 0x06, 90 }, { 0x0C, 2, 3, 1, 0, 0x48, 0 } }), true, 90, false);
+    Check("stinger", Chain(Q_HX_STINGER, { { 0xFF, 0x0F, 5, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, { 0xFF, 0x12, 5, 0, 0, 0, 0, 0, 0, 3, 0, 0xC9, 0x0E } }), true, 50, false);
+    Check("stinger charging", Chain(Q_HX_STINGER, { { 0xFF, 0x0F, 5, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, { 0xFF, 0x12, 5, 0, 0, 0, 0, 0, 0, 5, 0, 0xC9, 0x0E } }), true, -1, true);
+    CheckTrue("stinger busy", !AskIsAnswer(kAsk[Q_HX_STINGER], Frame{ 0xFF, 0x01, 0x00, 1 }.b, 64));
+    Check("virtuoso", Chain(Q_CSR_HS, { { 1, 1, 2, 0, 0x20, 0x03 }, { 1, 1, 2, 0, 1 } }), true, 80, true);
+    Check("virtuoso refused", Chain(Q_CSR_HS, { { 1, 1, 2, 5, 0x20, 0x03 } }), false, 0, false);
+    Check("void v2", Chain(Q_CSR_VOID2, { { 1, 1, 2, 0, 1 }, { 1, 1, 2, 0, 0xE8, 0x03 } }), true, 100, false);
+    Check("void v2 off", Chain(Q_CSR_VOID2, { { 1, 1, 2, 0, 1 }, { 1, 1, 2, 0, 0, 0 } }), false, 0, false);
+    Check("a50", Chain(Q_A50_G4, { { 2, 2, 0, 1 }, { 2, 2, 0, 0x80 | 55 } }), true, 55, true);
+    Check("a50 off", Chain(Q_A50_G4, { { 2, 2, 0, 0 }, { 2, 2, 0, 55 } }), false, 0, false);
+    Check("a50 x", Chain(Q_A50_G5, { { 2, 0x0C, 3, 0, 6, 0, 88, 0, 0 } }), true, 88, false);
+    Check("nova elite", Chain(Q_NOVA_ELITE, { { 1, 0xB0, 0, 0, 0, 0, 47, 0, 0, 0, 0, 0, 0, 0, 2, 2 } }), true, 47, true);
+    Check("nova elite off", Chain(Q_NOVA_ELITE, { { 1, 0xB0, 0, 0, 0, 0, 47, 0, 0, 0, 0, 0, 0, 0, 1, 0 } }), false, 0, false);
+    Check("inzone h5", Chain(Q_SONY, { { 2, 0x12, 4, 0xFF, 0, 0, 0x96, 0xC3, 0, 4, 0, 2, 0, 1, 70 } }), true, 70, true);
+    Check("inzone h5 off", Chain(Q_SONY, { { 2, 0x12, 4, 0xFF, 0, 0, 0x96, 0xC3, 0, 4, 0, 2, 0, 0, 0xFF } }), false, 0, false);
+    Check("inzone buds", Chain(Q_SONY_BUDS, { { 2, 0x12, 4, 0xFF, 0, 0, 0x96, 0xC3, 0, 4, 0, 2, 0, 0, 70, 0, 60 } }), true, 60, false);
+    Check("inzone one bud", Chain(Q_SONY_BUDS, { { 2, 0x12, 4, 0xFF, 0, 0, 0x96, 0xC3, 0, 4, 0, 2, 0, 0, 0xFF, 0, 60 } }), true, 60, false);
+    Check("blackshark v2 pro", Chain(Q_RZ_V2PRO, { { 0xFF, 0x0F, 5, 0xFE, 0x12, 4, 0x1F, 8, 5, 0, 0, 3, 0x0F, 0, 66 } }), true, 66, false);
+    Check("blackshark v2 pro charging", Chain(Q_RZ_V2PRO, { { 0xFF, 0x0F, 5, 0xFE, 0x12, 4, 0x1F, 8, 5, 0, 0, 9, 0x0F, 0, 80 } }), true, -1, true);
+    Check("blackshark v2 pro off", Chain(Q_RZ_V2PRO, { { 0xFF, 0x0F, 5, 0xFE, 0x12, 4, 0x1F, 8, 5, 0, 0, 3, 0, 0, 66 } }), false, 0, false);
+    Check("5565", Chain(Q_CMEDIA, { { 0x55, 0x65, 41, 2 } }), true, 41, false);
+    Check("5565 away", Chain(Q_CMEDIA, { { 0x55, 0x65, 41, 0x1A } }), false, 0, false);
+    Check("jbl", Chain(Q_JBL, { { 0x86, 0, 0xDD, 1, 0, 1, 0, 2, 0, 0, 0, 0x0D, 0, 1, 0, 0x80 | 30 } }), true, 30, true);
+    Check("jbl error", Chain(Q_JBL, { { 0x86, 0, 0xDD, 1, 0, 1, 0, 2, 0, 0, 0x80, 0x0D, 0, 1, 0, 30 } }), false, 0, false);
+    Check("rog pelta", Chain(Q_ROG_HS, { { 0xCC, 0x12, 7, 0, 0, 0, 58 }, { 0xCC, 0x12, 8, 0, 0, 1 } }), true, 58, true);
+    Check("rog cetra", Chain(Q_ROG_SPEEDNOVA, { { 0xCC, 0x12, 7, 0, 0, 0, 58, 40 }, { 0xCC, 0x12, 8, 0, 0, 0 } }), true, 40, false);
+    Check("rog cetra open", Chain(Q_ROG_OPEN, { { 0xCC, 0x12, 0x12, 0, 0, 58, 40 } }), true, 40, false);
+
+    Check("finalmouse", Chain(Q_FINAL, { { 5, 2, 0xA4, 1, 1 }, { 5, 2, 0x26, 1, 93 }, { 5, 2, 0xA5, 1, 0 } }), true, 93, false);
+    Check("vaxee", Chain(Q_VAXEE, { { 0x0E, 0xA5, 0x0B, 0, 1, 17 }, { 0x0E, 0xA5, 0x10, 0, 1, 1 } }), true, 85, true);
+    Check("sora v2", Chain(Q_SORA, { { 5, 0x15, 0, 0, 0, 0, 0, 0, 0, 72, 0, 0, 1 } }), true, 72, false);
+    Check("sora v2 off", Chain(Q_SORA, { { 5, 0x15, 0, 0, 0, 0, 0, 0, 0, 72, 0, 0, 0 } }), false, 0, false);
+    Check("ninjutso ten", Chain(Q_TEN, { { 6, 0x13, 0, 0, 0, 0, 0, 0, 1 }, { 6, 0x12, 0, 0, 0, 0, 0, 0, 35 }, { 6, 0x11, 0, 0, 0, 0, 0, 0, 0 } }), true, 35, false);
+    Check("mm712", Chain(Q_CM, { { 0x47, 0x81, 0, 0, 0, 0, 0, 0, 0, 0, 61, 1 } }), true, 61, true);
+    Check("ec-cw", Chain(Q_ZOWIE, { { 0x34, 0x0F, 82, 0xEC } }), true, 82, false);
+    Check("ec-cw off", Chain(Q_ZOWIE, { { 0, 0, 82, 0xEC } }), false, 0, false);
+    Check("kone pro air", Chain(Q_ROCCAT, { { 0x90, 0x0A, 4, 0, 0, 44, 0, 0, 0, 0, 44 } }), true, 44, false);
+    Check("kone pro air, bytes differ", Chain(Q_ROCCAT, { { 0x90, 0x0A, 4, 0, 0, 44, 0, 0, 0, 0, 45 } }), false, 0, false);
+    Check("msi", Chain(Q_MSI, { { 0x0F, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80 | 25 } }), true, 25, true);
+    Check("redragon", Chain(Q_REDRAGON, { { 5, 0x80, 1, 1 }, { 5, 0x90, 0x11, 68 } }), true, 68, false);
+    Check("attack shark r3", Chain(Q_RY, { { 0, 1, 0, 52, 1, 0, 1 } }), true, 52, false);
+    Check("attack shark r3 off", Chain(Q_RY, { { 0, 1, 0, 52, 1, 1, 1 } }), false, 0, false);
+
+    Check("azoth", Chain(Q_ROG_KB, { { 0x12, 1, 0, 0, 0, 77, 0, 0, 1 } }), true, 77, true);
+    Check("falchion", Chain(Q_ROG_FALCHION, { { 0x12, 1, 0, 0, 0, 1, 0, 0, 0, 0, 66 } }), true, 66, false);
+    Check("aula", Chain(Q_AULA, { { 0x13, 0xCA, 1, 0, 0, 81, 0x10 } }), true, 81, true);
+    Check("sonix", Chain(Q_SONIX, { { 0x20, 1, 0, 49 } }), true, 49, false);
+    Check("sonix asleep", Chain(Q_SONIX, { { 0x20, 1, 0, 0 } }), false, 0, false);
+
+    Check("vader 5", Chain(Q_FLYDIGI, { { 0x5A, 0xA5, 1, 0, 0, 130, 0, 0, 0, 0, 0, 0x04 } }), true, 80, false);
+    Check("vader 5 empty", Chain(Q_FLYDIGI, { { 0x5A, 0xA5, 1, 0, 0, 130, 0, 0, 0, 0, 0, 0x00 } }), true, 0, false);
+    Check("vader 5 charging", Chain(Q_FLYDIGI, { { 0x5A, 0xA5, 1, 0, 0, 130, 0, 0, 0, 0, 0, 0x14 } }), true, -1, true);
+    Check("apex 5", Chain(Q_FLYDIGI_A5, { { 4, 0x5A, 0xA5, 1, 0, 0, 128, 0, 0, 0, 0, 0, 0x25 } }), true, 100, false);
+    Check("apex 6", Chain(Q_FLYDIGI_A6, { { 0x5A, 0xA5, 1, 0, 0, 149, 0, 0, 0, 0, 0, 0x07 } }), true, 70, false);
+    CheckTrue("flydigi stick report", !AskIsAnswer(kAsk[Q_FLYDIGI], Frame{ 0x5A, 0xA5, 0xEF, 1 }.b, 64));
+    Check("nova 2", Chain(Q_NOVA2, { { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 54 } }), true, 54, false);
+    Check("nova 2 charging", Chain(Q_NOVA2, { { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF } }), true, -1, true);
+    Check("super nova", Chain(Q_SUPERNOVA, { { 6, 14, 0x0A, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33 } }), true, 33, false);
+    Check("8bitdo", Chain(Q_8BITDO, { { 2, 4, 0, 0, 0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+                                      { 2, 4, 0, 0, 0x21, 1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80 | 62 } }), true, 62, true);
+    CheckTrue("short answer", !AskIsAnswer(kAsk[Q_JBL], Frame{ 0x86, 0, 0xDD, 1 }.b, 12));
+}
+
+static void TestNewReaders() {
+    int par = 0;
+    Frame direct{ 0x50, 0x23, 6, 0, 0x00, 0x06, 0x05, 0, 1 };
+    CheckTrue("centurion root", CentReply(direct.b, 64, 0, 0, 0, &par) == CENT_DATA && direct.b[par] == 5);
+    Frame data{ 0x50, 0x23, 12, 0, 5, 0x10, 0, 6, 0, 8, 0x06, 73, 0, 1 };
+    CheckTrue("centurion battery", CentReply(data.b, 64, 5, 8, 0, &par) == CENT_DATA);
+    Check("centurion 73", DecodeCenturion(data.b + par), true, 73, true);
+    CheckTrue("centurion acknowledged", CentReply(Frame{ 0x50, 0x23, 4, 0, 5, 0x16, 0 }.b, 64, 5, 8, 0, &par) == CENT_OTHER);
+    CheckTrue("centurion off", CentReply(Frame{ 0x50, 0x23, 5, 0, 0xFF, 5, 0x16, 4 }.b, 64, 5, 8, 0, &par) == CENT_GONE);
+    CheckTrue("centurion left", CentReply(Frame{ 0x50, 0x23, 5, 0, 5, 0, 0, 0 }.b, 64, 5, 8, 0, &par) == CENT_GONE);
+    CheckTrue("centurion refused", CentReply(Frame{ 0x50, 0x23, 10, 0, 5, 0x10, 0, 4, 0, 0xFF, 8, 0x06, 2 }.b, 64, 5, 8, 0, &par) == CENT_GONE);
+
+    BYTE q[64] = { 2, 0, 0x60, 0, 0, 0, 4, 0, 0, 0x80, 0x21 };
+    Frame rz{ 2, 2, 0x60, 0, 0, 0, 5, 0, 0, 0x80, 0x21, 1, 1, 87 };
+    rz.b[62] = Xor(rz.b, 1, 61);
+    CheckTrue("razer headset 87", RazerHsValue(rz.b, 64, q) == 87);
+    rz.b[62] ^= 2;
+    CheckTrue("razer headset, other checksum", RazerHsValue(rz.b, 64, q) == 87);
+    rz.b[62] ^= 1;
+    CheckTrue("razer headset, damaged", RazerHsValue(rz.b, 64, q) == RZH_OTHER);
+    rz.b[1] = 1;
+    rz.b[62] = Xor(rz.b, 1, 61);
+    CheckTrue("razer headset busy", RazerHsValue(rz.b, 64, q) == RZH_BUSY);
+    BYTE x[64] = { 7, 0, 9, 0, 0, 0, 2, 7, 0x80 };
+    Frame v3{ 7, 2, 9, 0, 0, 0, 2, 7, 0x80, 0, 51 };
+    v3.b[62] = Xor(v3.b, 3, 60);
+    CheckTrue("blackshark v3 x 51", RazerV3xValue(v3.b, x) == 51);
+    v3.b[2] = 8;
+    CheckTrue("blackshark v3 x, older answer", RazerV3xValue(v3.b, x) == RZH_BUSY);
+
+    const BYTE race[] = { 5, 0x5B, 3, 0, 0xD6, 0x0C, 0, 5, 0x5D, 5, 0, 0xD6, 0x0C, 0, 0, 66 };
+    CheckTrue("maxwell 66", RaceLevel(race, sizeof(race)) == 66);
+    CheckTrue("maxwell, message cut", RaceLevel(race, sizeof(race) - 1) == -1);
+    const BYTE refused[] = { 5, 0x5B, 3, 0, 0xD6, 0x0C, 3 };
+    CheckTrue("maxwell refused", RaceLevel(refused, sizeof(refused)) == -2);
+
+    CheckTrue("bragi level", BragiIs(Frame{ 1, 2, 0, 0xE8, 3 }.b, 64, 9) && BragiValue(Frame{ 1, 2, 0, 0xE8, 3 }.b) == 1000);
+    CheckTrue("bragi other slot", !BragiIs(Frame{ 2, 2, 0, 0xE8, 3 }.b, 64, 9));
+    CheckTrue("bragi refused", BragiValue(Frame{ 1, 2, 5 }.b) == -1);
+
+    CheckTrue("attack shark button report", !XentaIs(Frame{ 3, 0x55, 0x10, 1, 1 }.b, 5));
+    Check("attack shark x11", DecodeXenta(Frame{ 3, 0x55, 0x40, 1, 78 }.b), true, 78, false);
+    Check("attack shark charging", DecodeXenta(Frame{ 3, 0x55, 0x40, 2, 78 }.b), true, -1, true);
+    Check("attack shark x6", DecodeXenta(Frame{ 3, 0x10, 0x40, 4, 7 }.b), true, 70, false);
+    Check("unknown 1d57 mouse", DecodeXenta(Frame{ 3, 0x11, 0x40, 1, 78 }.b), false, 0, false);
+}
+
 int main() {
+    TestAsk();
+    TestNewReaders();
     TestMice();
     TestLogitechHeadsets();
     TestSteelSeries();
